@@ -393,7 +393,33 @@ final class KeyboardViewController: UIInputViewController {
     )
     private let candidateScrollView = UIScrollView()
     private let candidateStackView = UIStackView()
-    private weak var clipboardPasteControl: UIPasteControl?
+    private struct ClipboardPreview {
+        let changeCount: Int
+        let text: String
+        let title: String
+
+        init(changeCount: Int, text: String) {
+            self.changeCount = changeCount
+            self.text = text
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let prefix = trimmed.prefix(8).lowercased()
+            if (prefix.hasPrefix("https://") || prefix.hasPrefix("http://")),
+               !trimmed.contains(where: \.isWhitespace),
+               let url = URLComponents(string: trimmed),
+               let host = url.host, !host.isEmpty {
+                title = host
+            } else {
+                let excerpt = trimmed.prefix(121)
+                let singleLine = excerpt.prefix(120).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                title = excerpt.count > 120 ? singleLine + "…" : singleLine
+            }
+        }
+    }
+
+    private weak var clipboardCandidateControl: UIControl?
+    private var clipboardPreview: ClipboardPreview?
+    private var attemptedClipboardChangeCount: Int?
+    private var clipboardPreviewTask: Task<Void, Never>?
     private var clipboardPasteRequest: UUID?
     private let compositionLabel = UILabel()
     private let candidateArea = UIStackView()
@@ -689,6 +715,10 @@ final class KeyboardViewController: UIInputViewController {
         closeDiagnostics()
         isKeyboardVisible = false
         clipboardPasteRequest = nil
+        clipboardPreviewTask?.cancel()
+        clipboardPreviewTask = nil
+        if clipboardPreview != nil { attemptedClipboardChangeCount = nil }
+        clipboardPreview = nil
         cancelSwipeInput()
         stopDeleteRepeat()
         setCursorTrackpadAppearance(active: false)
@@ -3674,11 +3704,6 @@ final class KeyboardViewController: UIInputViewController {
         return hasFullAccess
     }
 
-    private var hasPasteableClipboardContent: Bool {
-        let clipboard = UIPasteboard.general
-        return clipboard.hasStrings || clipboard.hasURLs
-    }
-
     @objc private nonisolated func clipboardDidChange() {
         Task { @MainActor [weak self] in
             self?.refreshClipboardCandidate()
@@ -3686,14 +3711,83 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func refreshClipboardCandidate() {
-        let shouldShow = canShowClipboardCandidate && hasPasteableClipboardContent
-        if shouldShow != (clipboardPasteControl?.superview != nil) {
+        let hadPreview = clipboardPreview != nil
+        let shouldShow = updateClipboardPreview()
+        if shouldShow != (clipboardCandidateControl?.superview != nil)
+            || (hadPreview && clipboardPreview == nil) {
             rebuildCandidateButtons()
         }
     }
 
+    private func updateClipboardPreview() -> Bool {
+        guard canShowClipboardCandidate else { return false }
+        let clipboard = UIPasteboard.general
+        let changeCount = clipboard.changeCount
+        if clipboardPreview?.changeCount != changeCount { clipboardPreview = nil }
+        guard clipboard.hasStrings || clipboard.hasURLs else {
+            clipboardPreview = nil
+            return false
+        }
+        guard attemptedClipboardChangeCount != changeCount, clipboardPreviewTask == nil else { return true }
+
+        // Reading the data can trigger an iOS permission alert. Do it outside the candidate rebuild.
+        clipboardPreviewTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled, let self else { return }
+            self.clipboardPreviewTask = nil
+            guard self.canShowClipboardCandidate else { return }
+            guard clipboard.changeCount == changeCount else {
+                self.refreshClipboardCandidate()
+                return
+            }
+            self.attemptedClipboardChangeCount = changeCount
+            let text = clipboard.hasURLs ? clipboard.url?.absoluteString : clipboard.string
+            guard let text, !text.isEmpty, self.canShowClipboardCandidate,
+                  clipboard.changeCount == changeCount else { return }
+            self.clipboardPreview = ClipboardPreview(changeCount: changeCount, text: text)
+            self.rebuildCandidateButtons()
+        }
+        return true
+    }
+
+    private func makeClipboardCandidate() -> UIControl {
+        if let preview = clipboardPreview, !preview.title.isEmpty {
+            let changeCount = preview.changeCount
+            var configuration = UIButton.Configuration.plain()
+            configuration.title = preview.title
+            configuration.titleLineBreakMode = .byTruncatingTail
+            configuration.image = UIImage(systemName: "clipboard")
+            configuration.imagePadding = 6
+            let button = UIButton(configuration: configuration, primaryAction: UIAction { [weak self] _ in
+                guard let self, self.canShowClipboardCandidate,
+                      let preview = self.clipboardPreview else { return }
+                guard preview.changeCount == changeCount,
+                      UIPasteboard.general.changeCount == changeCount else {
+                    self.refreshClipboardCandidate()
+                    return
+                }
+                self.insertClipboardText(preview.text)
+            })
+            button.accessibilityHint = "貼上剪貼簿內容"
+            return button
+        }
+
+        let configuration = UIPasteControl.Configuration()
+        configuration.displayMode = .iconAndLabel
+        let control = UIPasteControl(configuration: configuration)
+        control.target = self
+        return control
+    }
+
+    private func insertClipboardText(_ text: String) {
+        clipboardPasteRequest = nil
+        resetCompositionState()
+        textDocumentProxy.insertText(text)
+        refreshComposition()
+    }
+
     override func paste(itemProviders: [NSItemProvider]) {
-        guard clipboardPasteControl?.superview != nil, canShowClipboardCandidate,
+        guard let control = clipboardCandidateControl as? UIPasteControl,
+              control.superview != nil, canShowClipboardCandidate,
               let provider = itemProviders.first(where: {
                   $0.canLoadObject(ofClass: NSURL.self) || $0.canLoadObject(ofClass: NSString.self)
               }) else { return }
@@ -3701,16 +3795,15 @@ final class KeyboardViewController: UIInputViewController {
         let request = UUID()
         clipboardPasteRequest = request
         let documentID = textDocumentProxy.documentIdentifier
-        let insert: @Sendable (String?) -> Void = { [weak self] text in
-            Task { @MainActor in
-                guard let self, self.clipboardPasteRequest == request else { return }
-                self.clipboardPasteRequest = nil
-                guard let text, !text.isEmpty, self.canShowClipboardCandidate,
-                      self.textDocumentProxy.documentIdentifier == documentID else { return }
-                self.resetCompositionState()
-                self.textDocumentProxy.insertText(text)
-                self.refreshComposition()
-            }
+        let finishPaste: @MainActor @Sendable (String?) -> Void = { [weak self] text in
+            guard let self, self.clipboardPasteRequest == request else { return }
+            self.clipboardPasteRequest = nil
+            guard let text, !text.isEmpty, self.canShowClipboardCandidate,
+                  self.textDocumentProxy.documentIdentifier == documentID else { return }
+            self.insertClipboardText(text)
+        }
+        let insert: @Sendable (String?) -> Void = { text in
+            Task { @MainActor in finishPaste(text) }
         }
 
         if provider.canLoadObject(ofClass: NSURL.self) {
@@ -3724,20 +3817,20 @@ final class KeyboardViewController: UIInputViewController {
         guard keepsKeyboardResources else { return }
         let canShowClipboard = canShowClipboardCandidate
         if !canShowClipboard { clipboardPasteRequest = nil }
-        clipboardPasteControl = nil
+        clipboardCandidateControl = nil
         candidateStackView.arrangedSubviews.forEach { arrangedView in
             candidateStackView.removeArrangedSubview(arrangedView)
             arrangedView.removeFromSuperview()
         }
 
         guard !currentCandidates.isEmpty else {
-            if canShowClipboard, hasPasteableClipboardContent {
-                let configuration = UIPasteControl.Configuration()
-                configuration.displayMode = .iconAndLabel
-                let control = UIPasteControl(configuration: configuration)
-                control.target = self
-                clipboardPasteControl = control
+            if canShowClipboard, updateClipboardPreview() {
+                let control = makeClipboardCandidate()
+                clipboardCandidateControl = control
                 candidateStackView.addArrangedSubview(control)
+                control.widthAnchor.constraint(
+                    lessThanOrEqualTo: candidateScrollView.frameLayoutGuide.widthAnchor
+                ).isActive = true
                 candidateScrollView.setContentOffset(.zero, animated: false)
                 return
             }

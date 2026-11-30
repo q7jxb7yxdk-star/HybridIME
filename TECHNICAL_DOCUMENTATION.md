@@ -333,9 +333,9 @@ macOS 立即插入預設標點候選並記錄其範圍，在替換前驗證用�
 
 | 建置目標 | 產品 | 套件識別碼 | 部署目標 | 版本 |
 | --- | --- | --- | --- | --- |
-| `HybridIME` | macOS 應用程式／輸入法 | `com.sunny.inputmethod.hybridime` | macOS 26.0 | 1.5.1（組建編號 20261021） |
-| `HybridIMEiOS` | iOS／iPadOS 應用程式 | `com.sunny.inputmethod.hybridime.ios` | iOS 26.0 | 1.5.1（組建編號 20261021） |
-| `HybridIMEKeyboard` | 鍵盤延伸功能 | `com.sunny.inputmethod.hybridime.ios.keyboard` | iOS 26.0 | 1.5.1（組建編號 20261021） |
+| `HybridIME` | macOS 應用程式／輸入法 | `com.sunny.inputmethod.hybridime` | macOS 26.0 | 1.5.1（組建編號 20261130） |
+| `HybridIMEiOS` | iOS／iPadOS 應用程式 | `com.sunny.inputmethod.hybridime.ios` | iOS 26.0 | 1.5.1（組建編號 20261130） |
+| `HybridIMEKeyboard` | 鍵盤延伸功能 | `com.sunny.inputmethod.hybridime.ios.keyboard` | iOS 26.0 | 1.5.1（組建編號 20261130） |
 
 所有建置目標都將 Swift 語言版本設定為 5.0。專案沒有 `.xcconfig`、`.swift-version`、`.xcode-version`、CI 矩陣或套件鎖定檔。中繼資料記錄以 Xcode 26.5／26.6 建立或升級，但這不是正式的最低 Xcode 宣告。
 
@@ -349,7 +349,13 @@ macOS 立即插入預設標點候選並記錄其範圍，在替換前驗證用�
 
 延伸功能端點是 `com.apple.keyboard-service`，主要類別是 `KeyboardViewController`，主要語言是 `zh-Hant`，`IsASCIICapable=true` 且 `RequestsOpenAccess=true`。鍵盤透過 App Group 讀取主 App 設定的診斷按鈕顯示狀態。
 
-使用者開啟「允許完整取用」後，鍵盤可檢查系統剪貼簿是否包含文字或網址。鍵盤閒置且有可貼上的內容時，候選列會顯示系統 `UIPasteControl`。點按後，鍵盤才取得內容並透過 `textDocumentProxy.insertText` 插入目前的文字欄位。一般輸入、學習及診斷匯出毋須開啟完整取用。
+### 剪貼簿預覽與貼上
+
+只有 `hasFullAccess` 為真且鍵盤閒置時，`KeyboardViewController` 才會檢查剪貼簿的文字或網址。預覽把文字限制為單行，HTTP 或 HTTPS 網址只顯示網域。點按預覽時會核對 `UIPasteboard.changeCount`，再透過 `textDocumentProxy.insertText` 插入完整內容。預覽與原始內容暫存在鍵盤記憶體，鍵盤離開畫面時清除。
+
+iOS 可能在讀取預覽時要求跨 App 貼上授權。主 App 的「允許完整取用」連結透過 `UIApplication.openSettingsURLString` 開啟「中英鍵盤」的系統設定頁，並提示使用者可將「從其他 App 貼上」設為「允許」。一般輸入、學習及診斷匯出毋須開啟完整取用。
+
+剪貼簿有文字或網址但無法產生預覽時，候選列使用 `UIPasteControl`。`NSItemProvider` 回呼把載入的字串交給 `MainActor`，核對貼上請求及目前的文件識別碼後才插入。空剪貼簿或只有圖片時，候選列顯示原本的提示。跨 App 授權及實際貼上行為仍待真機驗證。
 
 ### 鍵盤隱私權資訊清單與歸屬聲明
 
@@ -361,7 +367,7 @@ macOS 立即插入預設標點候選並記錄其範圍，在替換前驗證用�
 
 執行期原始碼不會讀取環境變數。`Scripts/release.sh` 辨識 `HYBRIDIME_NOTARY_PROFILE`、`HYBRIDIME_RESUME_AFTER_APP_NOTARIZATION` 與 `HYBRIDIME_RELEASE_ROOT_OVERRIDE`；這些是僅供發行使用的控制項。`HYBRIDIME_NOTARY_PROFILE` 預設為共用設定檔 `sunny-notary-WX793X49GJ`；設定檔名稱可記錄，對應的 Keychain 憑證內容與密碼不得寫入儲存庫。指令前的環境變數指派只影響該次執行，不會改寫腳本預設值。
 
-發行腳本解析 `HybridIME` macOS scheme 的 Debug 與 Release 建置設定，除非兩者都使用版本 `1.5.1`、組建編號 `20261021`、部署目標 `26.0`，以及預期的 macOS 建置目標與套件識別碼，否則會硬停止。此預檢不會執行或證明簽署、公證、封裝釘選或發佈。目前 Xcode 專案的三個建置目標與發行腳本均設定為版本 `1.5.1`、組建編號 `20261021`；macOS 發行流程的本次執行證據另列於第 12 節。
+發行腳本解析 `HybridIME` macOS scheme 的 Debug 與 Release 建置設定，要求版本 `1.5.1`、組建編號 `20261021`、部署目標 `26.0`，以及預期的 macOS 建置目標與套件識別碼。Xcode 專案目前的組建編號為 `20261130`，與腳本的要求有出入，按目前設定執行前置檢查會停止發行流程。第 12 節保留 2026-10-21 的 macOS 發行驗證紀錄。
 
 封存後以 `vtool -show-build` 取得 Mach-O 部署資訊，再以 `/usr/bin/awk` 比較 `minos` 欄位：必須恰有兩筆，且均等於 `HYBRIDIME_DEPLOYMENT_TARGET`。此檢查不依賴 `rg` 的輸出格式；另以 `lipo -archs` 顯示架構。腳本可在任意目錄透過 `GIT_PAGER=cat zsh ~/Documents/Xcode/HybridIME/Scripts/release.sh` 執行，避免內部 `git diff --check` 進入分頁器。成功訊息只會在 SHA-256 產生後顯示；成品預設存放於 `/private/tmp`，必須另存。腳本不會建立 Git commit／tag 或 GitHub Release。
 

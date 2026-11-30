@@ -10,16 +10,17 @@ struct ContentView: View {
                     instruction(
                         number: 1,
                         title: "加入鍵盤",
-                        detail: linkingToSettings(
-                            "前往「設定」→「一般」→「鍵盤」→「鍵盤」→「新增鍵盤」，選擇 HybridIMEKeyboard。",
-                            linkText: "新增鍵盤"
-                        )
+                        detail: "前往「設定」→「一般」→「鍵盤」→「鍵盤」→「新增鍵盤」，選擇 HybridIMEKeyboard。"
                     )
                     instruction(
                         number: 2,
                         title: "從剪貼簿貼上",
                         detail: linkingToSettings(
-                            "如要使用候選列的「貼上」功能，請前往「設定」→「一般」→「鍵盤」→「鍵盤」→「HybridIMEKeyboard」，開啟「允許完整取用」。剪貼簿有文字或網址時，鍵盤閒置的候選列才會顯示「貼上」。一般輸入及學習毋須開啟此權限。",
+                            """
+                            如要使用候選列的「貼上」功能，請前往「設定」→「一般」→「鍵盤」→「鍵盤」→「HybridIMEKeyboard」，開啟「允許完整取用」。剪貼簿有文字或網址時，鍵盤閒置的候選列才會顯示「貼上」。一般輸入及學習毋須開啟此權限。
+
+                            如想持續允許剪貼簿預覽，請在「中英鍵盤」的系統設定頁，將「從其他 App 貼上」設為「允許」。此設定可隨時更改。
+                            """,
                             linkText: "允許完整取用"
                         )
                     )

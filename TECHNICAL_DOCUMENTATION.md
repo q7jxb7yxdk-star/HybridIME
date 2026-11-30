@@ -117,7 +117,7 @@ flowchart LR
 
 `cangjie` 的唯一且固定來源是 `HybridIMEKeyboard/LexiconData/hybridime-lexicon.sqlite3` 內的二進位 SQLite 表；不再有可重建它的 TSV／YAML 或建置工具。`Scripts/verify_static_lexicon.swift` 唯讀開啟該資料庫，驗證固定結構和列數，並完整比對 `association`、`bilingual` 與其來源。
 
-目前已納入儲存庫的資料庫回報 177,594 個雙語資料列與 244,887 個聯想資料列。這些數量是儲存庫快照，不是服務狀態。
+目前已納入儲存庫的資料庫回報 177,576 個雙語資料列與 244,887 個聯想資料列。這些數量是儲存庫快照，不是服務狀態。
 
 ### macOS 輸入流程
 

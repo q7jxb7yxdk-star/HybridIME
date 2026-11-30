@@ -1,6 +1,7 @@
 import UIKit
 import OSLog
 import Darwin
+import UniformTypeIdentifiers
 
 private final class KeyboardDiagnosticStore: @unchecked Sendable {
     static let shared = KeyboardDiagnosticStore()
@@ -392,6 +393,8 @@ final class KeyboardViewController: UIInputViewController {
     )
     private let candidateScrollView = UIScrollView()
     private let candidateStackView = UIStackView()
+    private weak var clipboardPasteControl: UIPasteControl?
+    private var clipboardPasteRequest: UUID?
     private let compositionLabel = UILabel()
     private let candidateArea = UIStackView()
     private let keyboardStackView = KeyboardStackView()
@@ -611,6 +614,7 @@ final class KeyboardViewController: UIInputViewController {
         super.viewDidAppear(animated)
         isKeyboardVisible = true
         updateInputModeSwitchKeyIfNeeded()
+        refreshClipboardCandidate()
         recordDiagnostic("view.appeared")
     }
 
@@ -684,6 +688,7 @@ final class KeyboardViewController: UIInputViewController {
         diagnosticPreferenceTask?.cancel()
         closeDiagnostics()
         isKeyboardVisible = false
+        clipboardPasteRequest = nil
         cancelSwipeInput()
         stopDeleteRepeat()
         setCursorTrackpadAppearance(active: false)
@@ -722,10 +727,12 @@ final class KeyboardViewController: UIInputViewController {
             resetCompositionState()
             refreshComposition()
         }
+        refreshClipboardCandidate()
     }
 
     override func textWillChange(_ textInput: UITextInput?) {
         super.textWillChange(textInput)
+        clipboardPasteRequest = nil
         if pendingSwipeContext != nil {
             resetCompositionState()
             refreshComposition()
@@ -743,6 +750,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func selectionWillChange(_ textInput: UITextInput?) {
         super.selectionWillChange(textInput)
+        clipboardPasteRequest = nil
         if pendingSwipeContext != nil {
             resetCompositionState()
             refreshComposition()
@@ -755,6 +763,7 @@ final class KeyboardViewController: UIInputViewController {
             resetCompositionState()
             refreshComposition()
         }
+        refreshClipboardCandidate()
     }
 
     private func configureSwipeInput() {
@@ -1361,6 +1370,15 @@ final class KeyboardViewController: UIInputViewController {
     private func configureInterface() {
         view.backgroundColor = .clear
         view.isOpaque = false
+
+        pasteConfiguration = UIPasteConfiguration(
+            acceptableTypeIdentifiers: [UTType.plainText.identifier, UTType.url.identifier]
+        )
+        for name in [UIPasteboard.changedNotification, UIPasteboard.removedNotification] {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(clipboardDidChange), name: name, object: nil
+            )
+        }
 
         candidateStackView.axis = .horizontal
         candidateStackView.alignment = .fill
@@ -3649,14 +3667,80 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    private var canShowClipboardCandidate: Bool {
+        guard isKeyboardVisible, keepsKeyboardResources, currentCandidates.isEmpty,
+              buffer.isEmpty, pendingPunctuationSelection == nil, !isSelectingAssociation,
+              !swipeIsDecoding, pendingSwipeContext == nil else { return false }
+        return hasFullAccess
+    }
+
+    private var hasPasteableClipboardContent: Bool {
+        let clipboard = UIPasteboard.general
+        return clipboard.hasStrings || clipboard.hasURLs
+    }
+
+    @objc private nonisolated func clipboardDidChange() {
+        Task { @MainActor [weak self] in
+            self?.refreshClipboardCandidate()
+        }
+    }
+
+    private func refreshClipboardCandidate() {
+        let shouldShow = canShowClipboardCandidate && hasPasteableClipboardContent
+        if shouldShow != (clipboardPasteControl?.superview != nil) {
+            rebuildCandidateButtons()
+        }
+    }
+
+    override func paste(itemProviders: [NSItemProvider]) {
+        guard clipboardPasteControl?.superview != nil, canShowClipboardCandidate,
+              let provider = itemProviders.first(where: {
+                  $0.canLoadObject(ofClass: NSURL.self) || $0.canLoadObject(ofClass: NSString.self)
+              }) else { return }
+
+        let request = UUID()
+        clipboardPasteRequest = request
+        let documentID = textDocumentProxy.documentIdentifier
+        let insert: @Sendable (String?) -> Void = { [weak self] text in
+            Task { @MainActor in
+                guard let self, self.clipboardPasteRequest == request else { return }
+                self.clipboardPasteRequest = nil
+                guard let text, !text.isEmpty, self.canShowClipboardCandidate,
+                      self.textDocumentProxy.documentIdentifier == documentID else { return }
+                self.resetCompositionState()
+                self.textDocumentProxy.insertText(text)
+                self.refreshComposition()
+            }
+        }
+
+        if provider.canLoadObject(ofClass: NSURL.self) {
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in insert(url?.absoluteString) }
+        } else {
+            _ = provider.loadObject(ofClass: String.self) { text, _ in insert(text) }
+        }
+    }
+
     private func rebuildCandidateButtons() {
         guard keepsKeyboardResources else { return }
+        let canShowClipboard = canShowClipboardCandidate
+        if !canShowClipboard { clipboardPasteRequest = nil }
+        clipboardPasteControl = nil
         candidateStackView.arrangedSubviews.forEach { arrangedView in
             candidateStackView.removeArrangedSubview(arrangedView)
             arrangedView.removeFromSuperview()
         }
 
         guard !currentCandidates.isEmpty else {
+            if canShowClipboard, hasPasteableClipboardContent {
+                let configuration = UIPasteControl.Configuration()
+                configuration.displayMode = .iconAndLabel
+                let control = UIPasteControl(configuration: configuration)
+                control.target = self
+                clipboardPasteControl = control
+                candidateStackView.addArrangedSubview(control)
+                candidateScrollView.setContentOffset(.zero, animated: false)
+                return
+            }
             let placeholder = UILabel()
             if swipeIsDecoding {
                 placeholder.text = "滑動辨識中…"

@@ -347,7 +347,9 @@ macOS 立即插入預設標點候選並記錄其範圍，在替換前驗證用�
 
 ### 鍵盤 Info.plist
 
-延伸功能端點是 `com.apple.keyboard-service`，主要類別是 `KeyboardViewController`，主要語言是 `zh-Hant`，`IsASCIICapable=true` 且 `RequestsOpenAccess=false`。鍵盤透過 App Group 唯讀取得主 App 設定的診斷按鈕顯示狀態。
+延伸功能端點是 `com.apple.keyboard-service`，主要類別是 `KeyboardViewController`，主要語言是 `zh-Hant`，`IsASCIICapable=true` 且 `RequestsOpenAccess=true`。鍵盤透過 App Group 讀取主 App 設定的診斷按鈕顯示狀態。
+
+使用者開啟「允許完整取用」後，鍵盤可檢查系統剪貼簿是否包含文字或網址。鍵盤閒置且有可貼上的內容時，候選列會顯示系統 `UIPasteControl`。點按後，鍵盤才取得內容並透過 `textDocumentProxy.insertText` 插入目前的文字欄位。一般輸入、學習及診斷匯出毋須開啟完整取用。
 
 ### 鍵盤隱私權資訊清單與歸屬聲明
 

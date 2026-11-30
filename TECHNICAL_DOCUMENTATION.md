@@ -148,9 +148,9 @@ Delete 按鈕的點按動作會呼叫一次 `deleteBackward()`。長按手勢在
 
 `SwipeInputGestureRecognizer` 只接受從已註冊字母鍵開始的單指直接觸控；VoiceOver 開啟及空白鍵游標模式期間不接受。位移達 14 點才進入連續辨識並取消原按鈕點按，保留最多約 512 個取樣點；功能鍵起滑不參與。超出鍵盤邊界過遠、非字母區放手、重建鍵盤或離開控制器時取消，軌跡以不攔截觸控的 `CAShapeLayer` 顯示。
 
-放手後依實際按鍵中心建立 `SwipePoint`／`SwipeKey`。`OfflineLexicon.swipeEnglishWords()` 從隨附英文聯想提取 2–24 個 ASCII 字母的詞及近似權重，`swipeCangjieCodes()` 讀取 1–5 碼；兩者首次在主 actor 讀取後留存陣列。幾何排序在 detached task 執行，僅跨 actor 傳遞 `Sendable` 值；generation、取消與文件快照檢查防止舊結果覆寫新輸入。
+放手後依實際按鍵中心建立 `SwipePoint`／`SwipeKey`。`SwipeDecodingWorker` actor 從隨附英文聯想提取 2–24 個 ASCII 字母的詞及近似權重，並讀取 1–5 碼倉頡碼。完整詞表載入、滑動幾何排序及候選理想路徑的全碼掃描都在此 actor 串行執行，跨 actor 傳遞 `Sendable` 值。載入使用獨立唯讀 SQLite 連線，於同步載入結束時關閉，不共用 `OfflineLexicon` 的主 actor 連線。呼叫工作的取消狀態直接傳入 actor；SQL 逐列載入、詞碼正規化、模板篩選及逐模板評分均檢查取消。提交前再次核對 generation、文件快照、可見狀態、頁面、Shift 及鍵盤尺寸，避免等待期間的舊結果寫入文字。
 
-`SwipePathDecoder` 將觀察路徑與按鍵模板重採樣為 24 點，以起終點、形狀、長度及穩定轉折位置評分，最多保留 768 個模板做比較；英文另以詞料權重輔助。倉頡結果池最多 64 碼，英文最多 24 詞，再由主 actor 上的 `UITextChecker` 檢查英文詞彙。優先使用可用的 `en_US`，否則使用其他可用的 `en_` 語言；沒有可用英文語言時不自動接受英文猜測。檢查結果最多快取 512 詞，聯想語料本身不作為有效英文單字的證明。相差不超過 0.03 的碼視為近乎同形，跨碼順序由折疊相鄰重複字根後的長度、完整碼長度、詞庫預設首字的聯想權重、幾何分數及碼序決定；學習只調整同碼字序。聯想權重是語料使用程度的近似，並非完整的字頻模型。
+`SwipePathDecoder` 將觀察路徑與按鍵模板重採樣為 24 點，以起終點、形狀、長度及穩定轉折位置評分，以最多 768 項的最大堆保留模板，再按原比較規則排序；篩選期間另有一個正在評估的模板，不再建立全部合資格模板後才截斷。起終點／長度、權重及文字的比較規則不變；英文另以詞料權重輔助。此上限不涵蓋完整詞表、正規化字典或整個 extension 的記憶體。倉頡結果池最多 64 碼，英文最多 24 詞，再由主 actor 上的 `UITextChecker` 檢查英文詞彙。優先使用可用的 `en_US`，否則使用其他可用的 `en_` 語言；沒有可用英文語言時不自動接受英文猜測。檢查結果最多快取 512 詞，聯想語料本身不作為有效英文單字的證明。相差不超過 0.03 的碼視為近乎同形，跨碼順序由折疊相鄰重複字根後的長度、完整碼長度、詞庫預設首字的聯想權重、幾何分數及碼序決定；學習只調整同碼字序。聯想權重是語料使用程度的近似，並非完整的字頻模型。
 
 小寫狀態下，通過詞彙檢查的明確英文學習偏好，僅在其幾何分數不比倉頡首選差超過 0.03（或沒有倉頡候選）時優先；學習不再跳過路徑檢查。中文須通過幾何分數不高於 0.50，分數不高於 0.10 的清晰路徑須優於有效英文比對超過 0.05，其他路徑須超過 0.10。相同路徑保留英文，例如 `hi`；`dup` 或 `duiop` 路徑則優於鄰近英文 `dip`，輸出「想」。英文比較改用支援 2–24 字母的 `geometricScore`，不再誤用限五碼的倉頡入口。否則輸出通過檢查的英文；無有效結果則不插入猜測文字，仍可明確要求原文。Shift／Caps Lock 走有效英文大小寫路徑。共線及重複字根不能僅靠空間路徑確定次數；例如 `mks` 與 `mmks` 可共用模板，因此需要替換候選。
 
@@ -158,9 +158,9 @@ Delete 按鈕的點按動作會呼叫一次 `deleteBackward()`。長按手勢在
 
 #### 共用候選快照與替換
 
-逐字輸入的 `refreshComposition` 與中文滑動上字的 `commitSwipeCandidate` 都使用 `compositionCandidates(for:precedingChinese:mode:)`。逐字模式只使用倉頡 decoder 的候選順序（例如無學習時 `ujmrt → 豐`）；滑動模式以碼的理想路徑生成 canonical matches，不採用每次手指的偏移來排列候選；快取只保留最多 16 個碼的幾何結果，按鍵中心改變即清除。學習排序與翻譯每次重新查詢。滑動候選包含基本碼、重複字根碼、最佳分數加 0.60 內的相近完整碼、既有 prefix 候選及雙語結果；每個碼都保留通過字型檢查的字，再去重。
+逐字輸入的 `refreshComposition` 與中文滑動上字的 `commitSwipeCandidate` 都使用 `compositionCandidates(for:precedingChinese:canonicalMatches:)`。逐字模式只使用倉頡 decoder 的候選順序（例如無學習時 `ujmrt → 豐`）；滑動模式以碼的理想路徑生成 canonical matches，不採用每次手指的偏移來排列候選；快取只保留最多 16 個碼的幾何結果，按鍵中心改變即清除。理想路徑掃描由 worker 執行，主 actor 接收結果後才組合候選及上字；取消或文件狀態變更會捨棄舊結果。忘記滑動候選的學習紀錄時沿用相同幾何快取；未命中時非同步更新候選 UI，該更新不刪除或插入文件文字。學習排序與翻譯每次重新查詢。滑動候選包含基本碼、重複字根碼、最佳分數加 0.60 內的相近完整碼、既有 prefix 候選及雙語結果；每個碼都保留通過字型檢查的字，再去重。
 
-完整英文字典命中優先，例如 `find` 先顯示「尋獲、找、找出、找到……」。未有同碼學習時，滑動模式保留基本碼首選在前，再交錯列出等價路徑的候選，例如 `mks` 自動輸出「功」，列表從「功、勁」開始。藍色首選直接使用目前輸入碼的精確學習紀錄，並只接受仍在列表中的同碼倉頡候選或明確的原始英文偏好；沒有字典命中時，有效同碼首選會移到最前。`toog → 難` 不再因幾何推測的首字不同而失去標記；`mmks` 紀錄也不會成為 `mks` 的首選。候選按鈕採單行自然寬度、左右各 6 點內距、4 點間距及水平抗伸縮優先級，橫向捲動，不設固定／最大寬度或額外 8 字截斷。
+精確倉頡碼候選優先，其次是完整英文字典命中，再列 prefix／幾何候選，最後加入相關中譯英結果；各組保留原有排序並共用去重及數量限制。例如未有學習時 `hey` 先顯示「冬、处、哎喲、喂、嘿、噲、欸……」。沒有精確倉頡碼時，完整英文字典仍排在其餘倉頡候選之前。未有同碼學習時，滑動模式保留基本碼首選在前，再交錯列出等價路徑的候選，例如 `mks` 自動輸出「功」，列表從「功、勁」開始。藍色首選直接使用目前輸入碼的精確學習紀錄，並只接受仍在列表中的同碼倉頡候選或明確的原始英文偏好；沒有字典命中時，有效同碼首選會移到最前。`toog → 難` 不再因幾何推測的首字不同而失去標記；`mmks` 紀錄也不會成為 `mks` 的首選。候選按鈕採單行自然寬度、左右各 6 點內距、4 點間距及水平抗伸縮優先級，橫向捲動，不設固定／最大寬度或額外 8 字截斷。
 
 `PendingSwipeReplacement` 保存已上字、文件 ID、完整可用前後文、選取狀態及 `CompositionCandidates`。點選列表中的已上字是零刪字、零插字、零學習的 no-op；其他候選須通過快照及尾綴檢查才刪舊上新。中譯英候選還須驗證要消耗的中文前綴，完成後不再沿用舊快照。手動倉頡替換記錄候選的實際完整碼，字典替換不記為倉頡學習。
 
@@ -218,7 +218,7 @@ open "$HOME/Library/Input Methods/HybridIME.app"
 
 macOS `StaticLexicon` 以 `SQLITE_OPEN_FULLMUTEX` 唯讀開啟資料庫、啟用 `query_only`、每批最多處理 32 個鍵值，並維持 256 項 FIFO 快取。iOS `OfflineLexicon` 在主 actor 上使用唯讀 `SQLITE_OPEN_NOMUTEX` 與 128 項 FIFO 快取。
 
-iOS 的英文滑動詞陣列與倉頡碼陣列另有生命週期快取，不受上述 128 項查詢快取限制。初次提取、字型檢查及擴展候選按鈕建立仍在主 actor，真機啟動延遲、捲動與 keyboard extension 記憶體壓力尚待驗證。
+iOS 的英文滑動詞陣列與倉頡碼陣列由程序共用的 `SwipeDecodingWorker` actor 各保留一份，不受上述 128 項查詢快取限制，也不在各控制器分別保存完整詞表。控制器隱藏及記憶體警告會先取消自身解碼，再排入 worker 快取清理；清理須等待當前同步工作回應取消或完成，不保證即時降低 physical footprint。完整提取及全碼掃描已移出主 actor；小量精確／prefix 查詢、字型檢查、學習排序及候選按鈕建立仍在主 actor。真機啟動延遲、捲動、記憶體壓力及注音切換是否改善尚待驗證。
 
 傳入 SQL 輔助程式的所有資料表與欄位名稱都是內部常數。使用者衍生的鍵值會使用繫結參數。
 
@@ -272,7 +272,7 @@ macOS 與 iOS 儲存庫各自建立：
 
 它們使用 WAL、`synchronous=NORMAL`、`SQLITE_OPEN_FULLMUTEX` 與結構版本 `2`。檔案命名為 `hybridime-user-learning.sqlite3`，位於建置目標容器的使用者域 Application Support `HybridIME/` 目錄下。
 
-沒有從舊版 `UserDefaults` 智慧／聯想鍵值遷移的機制，也沒有跨建置目標的 App Group。因此 macOS 與鍵盤的學習資料維持分離。由於靜態詞彙在程序存續期間不可變，因此沒有快取失效處理。
+沒有從舊版 `UserDefaults` 智慧／聯想鍵值遷移的機制，學習資料也不寫入 App Group。macOS 與鍵盤的學習資料維持分離。由於靜態詞彙在程序存續期間不可變，因此沒有快取失效處理。
 
 ## 7. 重要邏輯與演算法
 
@@ -347,7 +347,7 @@ macOS 立即插入預設標點候選並記錄其範圍，在替換前驗證用�
 
 ### 鍵盤 Info.plist
 
-延伸功能端點是 `com.apple.keyboard-service`，主要類別是 `KeyboardViewController`，主要語言是 `zh-Hant`，`IsASCIICapable=true` 且 `RequestsOpenAccess=false`。
+延伸功能端點是 `com.apple.keyboard-service`，主要類別是 `KeyboardViewController`，主要語言是 `zh-Hant`，`IsASCIICapable=true` 且 `RequestsOpenAccess=false`。鍵盤透過 App Group 唯讀取得主 App 設定的診斷按鈕顯示狀態。
 
 ### 鍵盤隱私權資訊清單與歸屬聲明
 
@@ -375,10 +375,62 @@ macOS 立即插入預設標點候選並記錄其範圍，在替換前驗證用�
 
 記錄的錯誤包含資源名稱或本機錯誤描述；原始碼不會刻意記錄輸入文字、候選或憑證。
 
+### iOS 鍵盤切換診斷
+
+`KeyboardViewController` 以 `OSLog.Logger` 的 `notice` 層級寫入系統 Unified Logging，subsystem 為 `com.sunny.inputmethod.hybridime.ios.keyboard`，category 為 `KeyboardDiagnostic`。鍵盤亦在自己的私有容器保存 `Application Support/KeyboardDiagnostics/current.log` 及 `previous.log`。每份最多 32 KiB，按 UTC 事件時間記錄。檔案在背景序列讀寫，以原子方式替換，目錄排除備份。尚未寫入的本機事件可能在程序突然終止時遺失。
+
+iOS 主 App 與鍵盤 extension 共用 App Group `group.com.sunny.inputmethod.hybridime.ios`，兩個目標都使用 `HybridIMEiOSDiagnostics.entitlements`。主 App 只寫入 `diagnostic-button` 顯示設定，鍵盤在 `viewWillAppear` 於背景重新讀取。未設定時預設隱藏，暫時無法讀取則沿用該控制器上次成功的值或預設值。診斷及學習資料都保留在鍵盤私有容器，格式 8 曾寫入共享容器的舊紀錄不會繼續更新，也不會匯入私有紀錄。
+
+- `view.loaded`：控制器載入，附版本、build 及 `diagnosticFormat=9`；一般控制器事件附 PID、程序 session UUID、控制器 UUID 及遞增序號，可區分同程序視圖重建與新程序啟動。最早版本沒有 `diagnosticFormat`；格式 2 加入初始化階段及欄位實際數值，格式 3 加入存活數量及釋放紀錄，格式 4 加入隱藏清理／重建及程序記憶體用量，格式 5 加入驗證碼／安全輸入旗標及欄位狀態的回呼前後取樣，格式 6 延後完整按鍵建立，並在控制器結束後移除自建介面。格式 7 移除欄位屬性的診斷取樣。格式 8 將預覽、問題標記和分享移至主 App。格式 9 恢復鍵盤私有紀錄及匯出，主 App 控制是否顯示按鈕。
+- `liveLoadedControllers`：目前程序內，已執行 `viewDidLoad` 且仍存活的控制器數量，使用 `NSHashTable` 弱引用追蹤，不保留控制器。這不是顯示中的鍵盤數量，也不包括尚未載入 view 的控制器；系統可能暫時保留多個實例，不能只憑數量大於 1 判定洩漏。
+- `controller.released`：控制器執行 `deinit` 後，將控制器 UUID、當時 UTC 時間（`releasedAt`）及自建 UI 引用交給 main actor；不捕捉控制器本身，也不存取或修改 UIKit 私有欄位。格式 6 在指定自建約束停用、root 移除、按鍵／候選清空及手勢／圖層移除後寫入 `appInterfaceDetached=true`。這只表示這些清理操作已執行，不代表全部物件或程序記憶體已釋放；Task 自己仍可能短暫持有清理所需的引用。此事件沒有控制器序號、版面或顯示狀態；行首時間及 `liveLoadedControllers` 是延後寫入時的狀態，可能已有其他控制器載入／釋放。未載入 view 的控制器亦可能產生釋放事件。程序被強制終止時不保證執行 `deinit` 或寫完這筆紀錄；缺少事件不能單獨證明洩漏。
+- `view.initialization`：`interface.begin`（開始建立外殼）、`interface.ready`（外殼建立完成）、`input.ready`（滑動輸入及外觀監聽設定完成）在首次 `viewDidLoad` 記錄；格式 6 的 `view.ready` 只表示外殼及初始外觀完成。`keyboard.ready`／`composition.ready` 改在 `viewWillAppear` 需要首次建立或重建完整按鍵／候選時記錄，接着記錄 `memory.resourcesRestored`；因此同一控制器可以有多輪。格式 5 以前這兩個階段也在 `viewDidLoad` 內。若缺少下一階段，只能縮小未完成或未留下紀錄的範圍，不能單靠它判定卡死或崩潰。
+- `view.willAppear`、`view.appeared`、`view.willDisappear`、`view.disappeared`：即將顯示／已顯示／離開生命週期。`view.ready` 不保證介面會被系統顯示；有 `view.willAppear` 而沒有 `view.appeared` 也可能是顯示流程中止。系統強制終止時不保證有離開事件。
+- `memory.warning`：收到 UIKit 記憶體警告；沒有此事件不表示沒有記憶體壓力或 Jetsam。
+- `memory.resourcesReleased`、`memory.resourcesRestored`：鍵盤完全消失後清理可重建資源，以及同一控制器準備顯示前建立／重建 UI（格式 6 也包括首次完整按鍵建立）。兩筆事件附 `footprintBeforeBytes`、`footprintAfterBytes`、`footprintDeltaBytes`，單位為 bytes；負差值代表後一次程序用量較低。數值由 `task_info(mach_task_self_, TASK_VM_INFO, ...)` 的 `phys_footprint` 取得，只讀取目前程序，不讀取宿主文字或其他程序；查詢失敗時記為 `unavailable`。測量在寫入該事件日誌之前完成。
+- `layout.changed`、`page.changed`、`globe.visibilityChanged`：版面、字母／數字／符號頁及自訂地球鍵需求變化。`globe` 是控制器保存的需求旗標，不代表系統底部地球鍵是否顯示；寬版 iPad 固定建立自訂地球鍵。
+- `fieldTraits.changed`（歷史報告）：格式 2 至 6 會記錄鍵盤及 Return 鍵類型，格式 5 至 6 另記錄驗證碼及安全輸入旗標。格式 7 停止讀取這四個屬性。判讀已匯出的舊報告時，請按各程序的 `view.loaded` 格式區分。
+- `diagnostic.opened`、`diagnostic.problemMarked`、`diagnostic.insertRequested`：開啟鍵盤診斷、標記回報時間及請求插入報告。標記時間是實際按鈕時間。
+- `globe.touch`：自訂地球鍵的觸控開始／結束／取消，`phase` 對應 UIKit raw value（0／3／4）。全部觸控事件仍原樣交給 `handleInputModeList(from:with:)`；此事件不表示使用者已選取某個鍵盤。
+
+日誌只包含上述中繼資料。診斷訊息以 public 寫入，方便匯出判讀。顯示開關只控制按鈕，背景記錄照常執行。每筆本機事件會在背景讀取並更新目前的日誌檔。兩份各 32 KiB 是檔案容量上限，CPU 及記憶體開銷未經真機量度。診斷面板開啟時才讀取兩份紀錄以供預覽，報告文字框隱藏頂部捲動邊緣效果，讓第一行保持清晰。
+
+鍵盤在使用者按下「插入診斷報告」後先等候先前的寫入，再確認診斷面板仍開啟、鍵盤仍可見，且文件識別碼相同才插入。文件識別碼只在記憶體比對。日誌不包含文件內容、文件識別碼、候選或宿主 App 識別碼。
+
+2026-11-22 19:52:54（香港時間）的 iPhone 崩潰報告顯示，HybridIME 在 `viewWillAppear` 為診斷讀取 `textDocumentProxy.keyboardType`，UIKit 拋出 Objective-C 例外，程序以 `SIGABRT` 終止。格式 7 移除整個欄位取樣，包括 `keyboardType`、`returnKeyType`、`textContentType` 和 `isSecureTextEntry`，讓診斷不會在鍵盤交接時觸發這條呼叫路徑。既有的生命週期、記憶體和手動問題標記仍可用來判讀。格式 7 不再提供 SMS 驗證碼或安全欄位的狀態快照。
+
+手動驗證時，從 WhatsApp 切到 Telegram，再點入文字欄，確認 HybridIME 出現且可正常輸入。若再遇到注音，記下實際發生時間。需要對照紀錄時，用新程序的 `view.loaded` 確認 `diagnosticFormat` 至少為 7。有新崩潰報告時，再比較其終止原因與呼叫堆疊。
+
+`makeKey` 的字型 transformer 預先計算並捕捉 `UIFont`，不捕捉控制器。先前 closure 呼叫 `self.controlKeyFontSize`，形成「控制器 → 按鍵 → configuration transformer → 控制器」強引用循環，使舊控制器及其資源無法只靠外部引用釋放。此處已移除該循環；是否還有其他保留路徑、實際記憶體是否改善，以及是否影響前景／背景切換後的鍵盤異常，仍需實機驗證，不能視為已證實的注音畫面修復。
+
+格式 4 在 `viewDidDisappear` 才清理，保留退場動畫期間的介面；重複消失回呼不會重複執行同一輪清理。清理取消滑動解碼及長按刪除、重設暫存組字、清除控制器及詞典的重建式快取（沿用 `OfflineLexicon.releaseCaches()` 釋放 SQLite 可回收記憶體），移除按鍵列、候選按鈕及放大鍵帽，並清除 `swipeLetterButtons`、Return／Space 按鈕等引用。輕量的外層 stack／候選捲動容器、手勢及既有 SQLite 連線保留，不刪除學習資料。放大鍵帽改為首次按住按鍵時才建立，消失時移除。
+
+格式 6 令 `keepsKeyboardResources` 初值為 false；`viewDidLoad` 只建立外殼及手勢（含適用版本的診斷入口），不建立完整按鍵列或候選 placeholder。`viewWillAppear` 才啟用資源建立，按目前版面及既有字母／數字／符號頁首次建立或重建按鍵與候選列，不會只因重建 UI 就初始化詞典。未準備顯示及隱藏清理後的版面／文字回呼不會重新建立按鍵／候選按鈕，直到下一次即將顯示。地球鍵需求仍延後至 `viewDidAppear` 後查詢。中途取消顯示但未收到 `viewDidDisappear` 的控制器，若仍存活，完整按鍵可能保留至下次清理或控制器結束；不宣稱消除所有保留情況。
+
+格式 6 另在 `deinit` 取消尚存的滑動 Task，將 root、按鍵／候選 stack、手勢、圖層及浮層引用交給 main actor 的清理 Task。只停用 `configureInterface` 建立並追蹤的高度及四邊約束，移除自建 root、清空按鍵／候選／root 的 arranged subviews，解除自建滑動手勢的回呼及目標並移除其圖層、放大鍵帽和診斷浮層。不依賴已收到消失回呼，也不更改系統容器或 UIKit 私有欄位。尚未載入 view 時這些操作亦可安全執行；Task 不會強迫讀取控制器的 `view`。
+
+2026-11-21 的實機 Allocations 及後續記憶體圖確認了「控制器已釋放但自建 UI 仍存活」的現象；圖中可見 UIKit 的 `UIInputView` 與其內容視圖雙向強引用，並經 subview 陣列持有自建 root／按鍵。這是此次資源清理的依據，不代表已量化 12:05 Jetsam 前的所有增長，也不代表此改動已在裝置驗證。應比較新版在相同操作後仍存活的按鍵、標籤、約束數量及程序用量，而非只比較控制器數量。
+
+`phys_footprint` 是整個鍵盤 extension 程序的用量，並非單一控制器或快取的配置大小；其他控制器、UIKit／CoreAnimation、allocator 保留頁面及已取消但尚未結束的工作，均可能影響前後差值。清理不保證立即降低用量；單次差值不能當作釋放了多少物件或證明已消除 Jetsam。`autoreleasepool` 只協助釋放本次清理產生的暫存引用及可釋放物件，不能強制系統收回全部頁面。
+
+手動驗證記憶體清理時，安裝目前版本後，在 WhatsApp 多次鎖屏／解鎖、切換前景／背景、收起／叫出鍵盤，再匯出報告。核對首次及重新顯示時的 `memory.resourcesRestored`、消失後的 `memory.resourcesReleased`，以及控制器結束後 `controller.released appInterfaceDetached=true`；若系統建立新 controller，應看到新一輪 `view.loaded`。另驗證首次鍵盤的高度及按鍵是否完整、正常點按、滑動、候選、長按刪除、放大鍵帽、數字／符號頁、橫直向切換及中途取消退場後的顯示。觀察相同程序 session 中的記憶體趨勢、`liveLoadedControllers` 及 `controller.released`；程序 session 更換後需分開比較。單次數值、短時間沒有釋放或缺少事件，都不足以判定洩漏已解決或仍存在。上述生命週期重建、實際記憶體差值及輸入功能仍待實機驗證；本次未執行 App Build/Test，由使用者手動進行。
+
+iPhone 收集方法（毋須 Mac 或「允許完整取用」）：
+
+1. 在主 App 的「鍵盤診斷」確認「顯示鍵盤診斷按鈕」已開啟，重新叫出 HybridIME。
+2. 遇到問題時，記下實際時間及使用中的 App。在備忘錄開啟空白筆記，切到 HybridIME，點「診斷」。需要時按「剛才變成注音」標記回報時間。
+3. 點「插入診斷報告」，再由備忘錄分享。
+
+簽署時，確認 Apple Developer 帳戶的 App Group 同時指派給 iOS 主 App 與鍵盤 extension。真機驗證時，關閉完整取用，分別確認開關兩個狀態、再次叫出鍵盤、跨程序保留及插入報告。隱藏按鈕時可用整行候選列，診斷仍會記錄。
+
+若另有 Mac，也可用 Console 選取已連接的 iPhone 並開始串流，以 `KeyboardDiagnostic` 或上述 subsystem 篩選；這只是額外收集方式。
+
+限制：HybridIME 沒有注音版面，但無法直接觀察系統選了哪個其他鍵盤，也無法攔截系統底部地球鍵。消失事件可能來自收起鍵盤、換 App、系統代用鍵盤或切換輸入法，不能單憑它證明原因。新的程序 session 只代表程序曾重啟，必須配合系統終止／Jetsam 紀錄才可判斷原因。系統日誌由 iOS 管理；本機日誌有輪替上限，強制終止或儲存失敗仍可能缺少最後事件，完整性不保證。這項診斷並非修復或自動故障偵測。iPhone 的開關同步、鍵盤匯出、跨程序保存及實機事件仍需手動驗證。
+
 ## 11. 安全性與隱私
 
 - 執行期離線，沒有驗證、權杖、Keychain、TLS、WebView、雲端或分析程式碼。
-- iOS 不要求開放存取，也沒有 App Group 權限；延伸功能儲存空間保留在自己的容器中。
+- iOS 的 App Group 只用於主 App 寫入診斷按鈕顯示設定。離線詞典與學習維持各自儲存路徑，毋須開啟完整取用。
 - 靜態 SQLite 是唯讀；學習 SQLite 位於本機，但沒有應用程式層級加密。
 - 鍵盤的隱私權資訊清單宣告不追蹤且不收集資料，並依 SystemBootTime 理由 `35F9.1` 使用 `systemUptime` 進行本機 Shift 雙擊時間判斷。
 - 宿主應用程式說明學習資料保留在鍵盤延伸功能的本機容器、不會傳送，且刪除應用程式（及其延伸功能）後會移除。它也說明在安全欄位、電話／姓名-電話欄位，或宿主停用第三方鍵盤的欄位中，iOS 會使用系統鍵盤。

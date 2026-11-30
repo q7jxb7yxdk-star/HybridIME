@@ -101,26 +101,33 @@ struct SwipePathDecoder {
         words: [SwipeWord],
         limit: Int
     ) -> [SwipeWord] {
-        guard limit > 0, let geometry = geometry(path: path, keys: keys) else { return [] }
+        guard !Task.isCancelled, limit > 0, let geometry = geometry(path: path, keys: keys) else { return [] }
         var weights: [String: Int] = [:]
         for word in words {
+            guard !Task.isCancelled else { return [] }
             let text = word.text.lowercased()
             guard isLetters(text), text.count <= 24 else { continue }
             weights[text] = max(weights[text] ?? 0, max(0, word.weight))
         }
         let templates = shortlist(
-            weights.map { ($0.key, $0.value) }, geometry: geometry
+            weights.lazy.map { ($0.key, $0.value) }, geometry: geometry
         )
-        let matches = templates.compactMap { template -> (SwipeWord, Double)? in
+        guard !Task.isCancelled else { return [] }
+        var matches: [(SwipeWord, Double)] = []
+        for template in templates {
+            guard !Task.isCancelled else { return [] }
             let score = score(template, geometry: geometry)
-            guard score <= 2.4 else { return nil }
+            guard score <= 2.4 else { continue }
             // Frequency breaks close geometric ties without overpowering path shape.
             let prior = min(log1p(Double(template.weight)), 12) * 0.018
-            return (SwipeWord(text: template.text, weight: template.weight), score - prior)
-        }.sorted {
+            matches.append((SwipeWord(text: template.text, weight: template.weight), score - prior))
+        }
+        guard !Task.isCancelled else { return [] }
+        matches.sort {
             if $0.1 != $1.1 { return $0.1 < $1.1 }
             return $0.0.text < $1.0.text
         }
+        guard !Task.isCancelled else { return [] }
         return Array(matches.prefix(min(limit, maximumTemplates)).map(\.0))
     }
 
@@ -130,19 +137,30 @@ struct SwipePathDecoder {
         codes: [String],
         limit: Int
     ) -> [SwipeCodeMatch] {
-        guard limit > 0, let geometry = geometry(path: path, keys: keys) else { return [] }
-        let normalized = Set(codes.lazy.map { $0.lowercased() }.filter {
-            isLetters($0) && $0.count <= 5
-        })
-        return Array(shortlist(normalized.map { ($0, 0) }, geometry: geometry)
-            .compactMap { template -> SwipeCodeMatch? in
-                let matchScore = score(template, geometry: geometry)
-                guard matchScore <= 1.8 else { return nil }
-                return SwipeCodeMatch(code: template.text, score: matchScore)
-            }.sorted {
-                if $0.score != $1.score { return $0.score < $1.score }
-                return $0.code < $1.code
-            }.prefix(min(limit, maximumTemplates)))
+        guard !Task.isCancelled, limit > 0, let geometry = geometry(path: path, keys: keys) else { return [] }
+        var normalized: Set<String> = []
+        for code in codes {
+            guard !Task.isCancelled else { return [] }
+            let text = code.lowercased()
+            if isLetters(text), text.count <= 5 { normalized.insert(text) }
+        }
+        let templates = shortlist(normalized.lazy.map { ($0, 0) }, geometry: geometry)
+        guard !Task.isCancelled else { return [] }
+        var matches: [SwipeCodeMatch] = []
+        for template in templates {
+            guard !Task.isCancelled else { return [] }
+            let matchScore = score(template, geometry: geometry)
+            if matchScore <= 1.8 {
+                matches.append(SwipeCodeMatch(code: template.text, score: matchScore))
+            }
+        }
+        guard !Task.isCancelled else { return [] }
+        matches.sort {
+            if $0.score != $1.score { return $0.score < $1.score }
+            return $0.code < $1.code
+        }
+        guard !Task.isCancelled else { return [] }
+        return Array(matches.prefix(min(limit, maximumTemplates)))
     }
 
     private static func geometry(path: [SwipePoint], keys: [SwipeKey]) -> Geometry? {
@@ -175,10 +193,21 @@ struct SwipePathDecoder {
         )
     }
 
-    private static func shortlist(_ entries: [(String, Int)], geometry: Geometry) -> [Template] {
+    private static func shortlist<Entries: Sequence>(_ entries: Entries, geometry: Geometry) -> [Template]
+    where Entries.Element == (String, Int) {
         guard let start = geometry.points.first, let end = geometry.points.last else { return [] }
+        // The root is the worst retained candidate. The comparison exactly matches
+        // the former full sort, so replacing the root preserves its best 768.
+        func better(_ left: Template, _ right: Template) -> Bool {
+            let lhs = left.endpointScore + abs(left.length - geometry.length) / geometry.spacing * 0.04
+            let rhs = right.endpointScore + abs(right.length - geometry.length) / geometry.spacing * 0.04
+            if lhs != rhs { return lhs < rhs }
+            if left.weight != right.weight { return left.weight > right.weight }
+            return left.text < right.text
+        }
         var templates: [Template] = []
         for (text, weight) in entries {
+            guard !Task.isCancelled else { return [] }
             guard let first = text.first, let last = text.last,
                   let firstPoint = geometry.keys[String(first)],
                   let lastPoint = geometry.keys[String(last)]
@@ -199,20 +228,37 @@ struct SwipePathDecoder {
             guard valid else { continue }
             let length = pathLength(points)
             let endpointScore = (startDistance + endDistance) * 0.5
-            templates.append(Template(
+            let template = Template(
                 text: text, points: points, length: length,
                 endpointScore: endpointScore, weight: weight
-            ))
+            )
+            if templates.count < maximumTemplates {
+                templates.append(template)
+                var child = templates.count - 1
+                while child > 0 {
+                    let parent = (child - 1) / 2
+                    guard better(templates[parent], templates[child]) else { break }
+                    templates.swapAt(parent, child)
+                    child = parent
+                }
+            } else if better(template, templates[0]) {
+                templates[0] = template
+                var parent = 0
+                while true {
+                    let left = parent * 2 + 1
+                    guard left < templates.count else { break }
+                    let right = left + 1
+                    let worseChild = right < templates.count && better(templates[left], templates[right])
+                        ? right : left
+                    guard better(templates[parent], templates[worseChild]) else { break }
+                    templates.swapAt(parent, worseChild)
+                    parent = worseChild
+                }
+            }
         }
-        // A cheap lower-cost approximation bounds the more expensive shape comparison.
-        templates.sort {
-            let lhs = $0.endpointScore + abs($0.length - geometry.length) / geometry.spacing * 0.04
-            let rhs = $1.endpointScore + abs($1.length - geometry.length) / geometry.spacing * 0.04
-            if lhs != rhs { return lhs < rhs }
-            if $0.weight != $1.weight { return $0.weight > $1.weight }
-            return $0.text < $1.text
-        }
-        return Array(templates.prefix(maximumTemplates))
+        guard !Task.isCancelled else { return [] }
+        templates.sort(by: better)
+        return Task.isCancelled ? [] : templates
     }
 
     private static func score(_ template: Template, geometry: Geometry) -> Double {

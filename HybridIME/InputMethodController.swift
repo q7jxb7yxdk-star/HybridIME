@@ -1,5 +1,6 @@
 import AppKit
 import InputMethodKit
+import OSLog
 
 @objc(HybridIMEInputController)
 @MainActor
@@ -67,6 +68,23 @@ final class InputMethodController: IMKInputController {
     private var learnedChineseContext = ""
     private var suppressAssociationsUntilNextInput = false
     private var hasRegisteredLifecycleObservers = false
+    // Temporary diagnostics for the Obsidian delete-and-retype issue.
+    private static let obsidianLogger = Logger(
+        subsystem: "com.sunny.inputmethod.hybridime",
+        category: "ObsidianDiagnostic"
+    )
+    private var diagnosticEventSequence = 0
+
+    private func traceObsidian(_ stage: String, client sender: Any? = nil) {
+        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "md.obsidian"
+        else { return }
+        let inputClient = sender as? IMKTextInput
+        let selection = inputClient.map { NSStringFromRange($0.selectedRange()) } ?? "unavailable"
+        let range = directComposition.map { NSStringFromRange($0.range) } ?? "none"
+        let message = "controller=\(ObjectIdentifier(self)) event=\(diagnosticEventSequence) \(stage) selection=\(selection) composition=\(range) bufferUTF16=\(buffer.utf16.count)"
+        // Log ranges, lengths, and match results only; never log document text.
+        Self.obsidianLogger.notice("\(message, privacy: .public)")
+    }
 
     deinit {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -90,6 +108,14 @@ final class InputMethodController: IMKInputController {
         }
 
         registerLifecycleObserversIfNeeded()
+        diagnosticEventSequence += 1
+        let diagnosticKey = event.type == .keyDown || event.type == .flagsChanged
+            ? " keyCode=\(event.keyCode)" : ""
+        traceObsidian(
+            "event.begin type=\(event.type.rawValue)\(diagnosticKey) modifiers=\(event.modifierFlags.rawValue)",
+            client: sender
+        )
+        defer { traceObsidian("event.end", client: sender) }
 
         if event.type == .keyDown {
             adoptPendingBrowserInput(from: sender)
@@ -188,7 +214,6 @@ final class InputMethodController: IMKInputController {
             let index = candidateIndex(for: event),
             currentCandidateActions.indices.contains(index),
             !isNewPunctuationInput(event),
-            !shouldContinuePunctuationInput(event),
             !isInvalidPunctuationCandidateIndex(index),
             !buffer.isEmpty || isSelectingPunctuation || isSelectingAssociation
         {
@@ -402,7 +427,9 @@ final class InputMethodController: IMKInputController {
         _ text: String,
         into sender: Any?
     ) -> Bool {
+        traceObsidian("insert.begin textUTF16=\(text.utf16.count)", client: sender)
         guard let inputClient = sender as? IMKTextInput else {
+            traceObsidian("insert.skip missingClient", client: sender)
             return false
         }
 
@@ -412,6 +439,7 @@ final class InputMethodController: IMKInputController {
 
         let selection = inputClient.selectedRange()
         guard selection.location != NSNotFound else {
+            traceObsidian("insert.skip selectionNotFound", client: sender)
             return false
         }
 
@@ -419,6 +447,7 @@ final class InputMethodController: IMKInputController {
             text,
             replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
         )
+        traceObsidian("insert.afterHostInsertion", client: sender)
         let insertedLength = text.utf16.count
         if let directComposition {
             self.directComposition = DirectComposition(
@@ -439,6 +468,7 @@ final class InputMethodController: IMKInputController {
     }
 
     private func deleteLastDirectCharacter(from sender: Any?) -> Bool {
+        traceObsidian("delete.begin", client: sender)
         guard
             let inputClient = sender as? IMKTextInput,
             let directComposition,
@@ -454,7 +484,9 @@ final class InputMethodController: IMKInputController {
             location: NSMaxRange(directComposition.range) - removedLength,
             length: removedLength + inputClient.selectedRange().length
         )
+        traceObsidian("delete.beforeHostDeletion range=\(NSStringFromRange(deletionRange))", client: sender)
         inputClient.insertText("", replacementRange: deletionRange)
+        traceObsidian("delete.afterHostDeletion", client: sender)
         buffer.removeLast()
 
         if buffer.isEmpty {
@@ -817,7 +849,8 @@ final class InputMethodController: IMKInputController {
         resetState()
     }
 
-    private func resetState() {
+    private func resetState(reason: String = #function, line: Int = #line) {
+        traceObsidian("reset caller=\(reason):\(line)")
         buffer = ""
         directComposition = nil
         pendingBrowserInput = nil
@@ -1062,17 +1095,29 @@ final class InputMethodController: IMKInputController {
     }
 
     private func directCompositionMatches(in client: IMKTextInput) -> Bool {
-        guard let directComposition else { return false }
+        guard let directComposition else {
+            traceObsidian("match.failed missingComposition", client: client)
+            return false
+        }
         let selection = client.selectedRange()
         guard
             selection.location == NSMaxRange(directComposition.range)
         else {
+            traceObsidian(
+                "match.failed caret expected=\(NSMaxRange(directComposition.range)) actual=\(NSStringFromRange(selection))",
+                client: client
+            )
             return false
         }
         let existingText = client.attributedSubstring(
             from: directComposition.range
         )?.string
-        return existingText == nil || existingText == buffer
+        let matches = existingText == nil || existingText == buffer
+        traceObsidian(
+            "match.text readable=\(existingText != nil) existingUTF16=\(existingText?.utf16.count ?? -1) matches=\(matches)",
+            client: client
+        )
+        return matches
     }
 
     private func commitTranslation(
@@ -1328,10 +1373,6 @@ final class InputMethodController: IMKInputController {
                 for: currentCandidates,
                 punctuation: punctuation
             ),
-            shiftKeyCandidates: shiftKeyCandidates(
-                for: currentCandidates,
-                punctuation: punctuation
-            ),
             client: client
         )
     }
@@ -1422,31 +1463,8 @@ final class InputMethodController: IMKInputController {
         }
     }
 
-    private func shiftKeyCandidates(
-        for candidates: [String],
-        punctuation: (
-            halfWidth: String,
-            fullWidth: String,
-            candidates: [String],
-            chineseDefault: String?
-        )
-    ) -> [String]? {
-        candidates
-    }
-
     private func isInvalidPunctuationCandidateIndex(_ index: Int) -> Bool {
         isSelectingPunctuation && !currentCandidateActions.indices.contains(index)
-    }
-
-    private func shouldContinuePunctuationInput(_ event: NSEvent) -> Bool {
-        guard isSelectingPunctuation else {
-            return false
-        }
-        guard !isShiftModified(event) else { return false }
-        guard let character = event.charactersIgnoringModifiers?.first else {
-            return false
-        }
-        return character.isNumber
     }
 
     private func isNewPunctuationInput(_ event: NSEvent) -> Bool {
@@ -1629,10 +1647,6 @@ final class InputMethodController: IMKInputController {
     }
 
     private func candidateIndex(for event: NSEvent) -> Int? {
-        if isSelectingPunctuation && !isShiftModified(event) {
-            return nil
-        }
-
         if let character = event.charactersIgnoringModifiers?.first {
             if character == "0" {
                 return 9

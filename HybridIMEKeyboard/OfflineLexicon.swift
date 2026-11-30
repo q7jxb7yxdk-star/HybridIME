@@ -23,8 +23,6 @@ final class OfflineLexicon {
     private var cache: [CacheKey: [String]] = [:]
     private var cacheOrder: [CacheKey] = []
     private let cacheLimit = 128
-    private var cachedSwipeWords: [SwipeWord]?
-    private var cachedSwipeCodes: [String]?
     private var cangjiePrefixCache: [String: [(code: String, text: String)]] = [:]
     private var cangjiePrefixCacheOrder: [String] = []
     private let cangjiePrefixCacheLimit = 16
@@ -52,6 +50,18 @@ final class OfflineLexicon {
         }
     }
 
+    /// Drop only reconstructible data; the bundled database and learned data
+    /// are unchanged. Subsequent lookups refill these caches on demand.
+    func releaseCaches() {
+        cache.removeAll(keepingCapacity: false)
+        cacheOrder.removeAll(keepingCapacity: false)
+        cangjiePrefixCache.removeAll(keepingCapacity: false)
+        cangjiePrefixCacheOrder.removeAll(keepingCapacity: false)
+        if let database {
+            sqlite3_db_release_memory(database)
+        }
+    }
+
     func chineseCandidates(for english: String, limit: Int = 10) -> [String] {
         candidates(
             table: "bilingual",
@@ -60,57 +70,6 @@ final class OfflineLexicon {
             key: english.lowercased(),
             limit: limit
         )
-    }
-
-    /// Reuses the bundled CC0 English associations; counts are approximate word priors.
-    func swipeEnglishWords() -> [SwipeWord] {
-        if let cachedSwipeWords { return cachedSwipeWords }
-        guard database != nil else { return [] }
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(database,
-            "SELECT key, candidates FROM association WHERE language = 1",
-            -1, &statement, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(statement) }
-        var weights: [String: Int] = [:]
-        func isWord(_ word: String) -> Bool {
-            (2...24).contains(word.count)
-                && word.utf8.allSatisfy { (97...122).contains($0) }
-        }
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let keyBytes = sqlite3_column_text(statement, 0),
-                  let valueBytes = sqlite3_column_text(statement, 1) else { continue }
-            let key = String(cString: keyBytes)
-            if isWord(key) { weights[key, default: 1] += 1 }
-            let fields = String(cString: valueBytes).split(separator: "\t")
-            for index in stride(from: 0, to: max(0, fields.count - 1), by: 2) {
-                let word = String(fields[index])
-                if isWord(word), let count = Int(fields[index + 1]) {
-                    weights[word, default: 1] += min(max(count, 0), 1_000_000)
-                }
-            }
-        }
-        let words = weights.map { SwipeWord(text: $0.key, weight: $0.value) }
-            .sorted { $0.text < $1.text }
-        cachedSwipeWords = words
-        return words
-    }
-
-    func swipeCangjieCodes() -> [String] {
-        if let cachedSwipeCodes { return cachedSwipeCodes }
-        guard database != nil else { return [] }
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(database,
-            "SELECT code FROM cangjie WHERE length(code) BETWEEN 1 AND 5 ORDER BY code",
-            -1, &statement, nil) == SQLITE_OK else { return [] }
-        defer { sqlite3_finalize(statement) }
-        var codes: [String] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard let bytes = sqlite3_column_text(statement, 0) else { continue }
-            let code = String(cString: bytes)
-            if code.utf8.allSatisfy({ (97...122).contains($0) }) { codes.append(code) }
-        }
-        cachedSwipeCodes = codes
-        return codes
     }
 
     func cangjieCandidates(for code: String, limit: Int = 10) -> [String] {
@@ -279,7 +238,7 @@ final class OfflineLexicon {
         }
     }
 
-    nonisolated private static func resourceURL(in bundle: Bundle) -> URL? {
+    nonisolated static func resourceURL(in bundle: Bundle) -> URL? {
         bundle.url(
             forResource: "hybridime-lexicon",
             withExtension: "sqlite3",
@@ -289,4 +248,126 @@ final class OfflineLexicon {
             withExtension: "sqlite3"
         )
     }
+}
+
+/// Serializes full-vocabulary work without sharing OfflineLexicon's main-actor handle.
+actor SwipeDecodingWorker {
+    static let shared = SwipeDecodingWorker()
+
+    struct Result: Sendable {
+        let english: [SwipeWord]
+        let chinese: [SwipeCodeMatch]
+    }
+
+    private enum LoadError: Error { case unavailable, queryFailed }
+    private var cachedSwipeWords: [SwipeWord]?
+    private var cachedSwipeCodes: [String]?
+
+    func releaseCaches() {
+        cachedSwipeWords = nil
+        cachedSwipeCodes = nil
+    }
+
+    func decode(path: [SwipePoint], keys: [SwipeKey]) throws -> Result {
+        try Task.checkCancellation()
+        let codes = try swipeCangjieCodes()
+        let chinese = SwipePathDecoder.rankCodes(path: path, keys: keys, codes: codes, limit: 64)
+        try Task.checkCancellation()
+        let words = try swipeEnglishWords()
+        let english = SwipePathDecoder.rank(path: path, keys: keys, words: words, limit: 24)
+        try Task.checkCancellation()
+        return Result(english: english, chinese: chinese)
+    }
+
+    func canonicalMatches(for code: String, keys: [SwipeKey]) throws -> [SwipeCodeMatch] {
+        try Task.checkCancellation()
+        guard (2...5).contains(code.count) else { return [] }
+        let centers = Dictionary(uniqueKeysWithValues: keys.map {
+            ($0.letter, SwipePoint(x: $0.x, y: $0.y))
+        })
+        let path = code.lowercased().compactMap { centers[String($0)] }
+        guard path.count == code.count else { return [] }
+        let codes = try swipeCangjieCodes()
+        let matches = SwipePathDecoder.rankCodes(path: path, keys: keys, codes: codes, limit: 64)
+        try Task.checkCancellation()
+        return matches
+    }
+
+    private func openDatabase() throws -> OpaquePointer {
+        try Task.checkCancellation()
+        guard let url = OfflineLexicon.resourceURL(in: .main) else { throw LoadError.unavailable }
+        var database: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
+              let opened = database else {
+            if let database { sqlite3_close(database) }
+            throw LoadError.unavailable
+        }
+        return opened
+    }
+
+    /// Reuses the bundled CC0 English associations; counts are approximate word priors.
+    private func swipeEnglishWords() throws -> [SwipeWord] {
+        if let cachedSwipeWords { return cachedSwipeWords }
+        let database = try openDatabase()
+        defer { sqlite3_close(database) }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database,
+            "SELECT key, candidates FROM association WHERE language = 1",
+            -1, &statement, nil) == SQLITE_OK else { throw LoadError.queryFailed }
+        defer { sqlite3_finalize(statement) }
+        var weights: [String: Int] = [:]
+        func isWord(_ word: String) -> Bool {
+            (2...24).contains(word.count)
+                && word.utf8.allSatisfy { (97...122).contains($0) }
+        }
+        var status = sqlite3_step(statement)
+        while status == SQLITE_ROW {
+            try Task.checkCancellation()
+            defer { status = sqlite3_step(statement) }
+            guard let keyBytes = sqlite3_column_text(statement, 0),
+                  let valueBytes = sqlite3_column_text(statement, 1) else { continue }
+            let key = String(cString: keyBytes)
+            if isWord(key) { weights[key, default: 1] += 1 }
+            let fields = String(cString: valueBytes).split(separator: "\t")
+            for index in stride(from: 0, to: max(0, fields.count - 1), by: 2) {
+                try Task.checkCancellation()
+                let word = String(fields[index])
+                if isWord(word), let count = Int(fields[index + 1]) {
+                    weights[word, default: 1] += min(max(count, 0), 1_000_000)
+                }
+            }
+        }
+        guard status == SQLITE_DONE else { throw LoadError.queryFailed }
+        try Task.checkCancellation()
+        let words = weights.map { SwipeWord(text: $0.key, weight: $0.value) }
+            .sorted { $0.text < $1.text }
+        try Task.checkCancellation()
+        cachedSwipeWords = words
+        return words
+    }
+
+    private func swipeCangjieCodes() throws -> [String] {
+        if let cachedSwipeCodes { return cachedSwipeCodes }
+        let database = try openDatabase()
+        defer { sqlite3_close(database) }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database,
+            "SELECT code FROM cangjie WHERE length(code) BETWEEN 1 AND 5 ORDER BY code",
+            -1, &statement, nil) == SQLITE_OK else { throw LoadError.queryFailed }
+        defer { sqlite3_finalize(statement) }
+        var codes: [String] = []
+        var status = sqlite3_step(statement)
+        while status == SQLITE_ROW {
+            try Task.checkCancellation()
+            defer { status = sqlite3_step(statement) }
+            guard let bytes = sqlite3_column_text(statement, 0) else { continue }
+            let code = String(cString: bytes)
+            if code.utf8.allSatisfy({ (97...122).contains($0) }) { codes.append(code) }
+        }
+        guard status == SQLITE_DONE else { throw LoadError.queryFailed }
+        try Task.checkCancellation()
+        cachedSwipeCodes = codes
+        return codes
+    }
+
 }

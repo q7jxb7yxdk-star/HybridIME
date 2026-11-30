@@ -1,7 +1,120 @@
 import UIKit
+import OSLog
+import Darwin
+
+private final class KeyboardDiagnosticStore: @unchecked Sendable {
+    static let shared = KeyboardDiagnosticStore()
+
+    private let queue = DispatchQueue(label: "com.sunny.inputmethod.hybridime.keyboard-diagnostics", qos: .utility)
+    // Storage and timestamps are confined to queue.
+    private lazy var disk = KeyboardDiagnosticDiskStorage()
+
+    private init() {}
+
+    func append(_ message: String) {
+        let eventTime = Date()
+        queue.async {
+            autoreleasepool { self.disk.append(message, at: eventTime) }
+        }
+    }
+
+    func report(completion: @escaping @MainActor @Sendable (String) -> Void) {
+        queue.async {
+            let report = autoreleasepool { self.disk.report() }
+            DispatchQueue.main.async { completion(report) }
+        }
+    }
+}
+
+private final class KeyboardDiagnosticDiskStorage {
+    private static let fileLimit = 32 * 1024
+    private let directory: URL?
+    private let timestamp = ISO8601DateFormatter()
+    private var storageFailed = false
+
+    init() {
+        do {
+            let support = try FileManager.default.url(
+                for: .applicationSupportDirectory, in: .userDomainMask,
+                appropriateFor: nil, create: true
+            )
+            var folder = support.appendingPathComponent("KeyboardDiagnostics", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try folder.setResourceValues(values)
+            directory = folder
+        } catch {
+            directory = nil
+            storageFailed = true
+        }
+    }
+
+    private func read(_ name: String, in directory: URL) throws -> Data {
+        do {
+            let file = try FileHandle(forReadingFrom: directory.appendingPathComponent(name))
+            defer { try? file.close() }
+            return try file.read(upToCount: Self.fileLimit) ?? Data()
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return Data()
+        }
+    }
+
+    func append(_ message: String, at eventTime: Date) {
+        guard let directory else { return }
+        let line = Data("\(timestamp.string(from: eventTime)) \(message)\n".utf8)
+        guard line.count <= Self.fileLimit else { return }
+        do {
+            var current = try read("current.log", in: directory)
+            if current.count + line.count > Self.fileLimit {
+                try current.write(to: directory.appendingPathComponent("previous.log"), options: .atomic)
+                current.removeAll(keepingCapacity: false)
+            }
+            current.append(line)
+            try current.write(to: directory.appendingPathComponent("current.log"), options: .atomic)
+            storageFailed = false
+        } catch {
+            storageFailed = true
+        }
+    }
+
+    func report() -> String {
+        var history = ""
+        if let directory {
+            do {
+                let previous = try read("previous.log", in: directory)
+                let current = try read("current.log", in: directory)
+                history = String(decoding: previous + current, as: UTF8.self)
+            } catch {
+                storageFailed = true
+            }
+        }
+        let status = storageFailed
+            ? "本機日誌讀寫失敗，紀錄可能不完整。"
+            : "最多保留兩份各 32 KiB 的近期紀錄；時間為 UTC。"
+        return "HybridIME 鍵盤診斷\n匯出時間：\(timestamp.string(from: Date()))\n\(status)\n不含輸入文字或候選；問題標記時間是回報時間。\n\n\(history)"
+    }
+}
 
 @MainActor
 final class KeyboardViewController: UIInputViewController {
+    private final class KeyboardRootStackView: UIStackView {
+        // Only constraints installed by this controller, including its height.
+        // Keep them with the root so deinit can transfer one actor-isolated
+        // resource to cleanup without retaining the controller or its inputView.
+        var attachmentConstraints: [NSLayoutConstraint] = []
+
+        func detachFromInputView() {
+            NSLayoutConstraint.deactivate(attachmentConstraints)
+            attachmentConstraints.removeAll()
+            removeFromSuperview()
+        }
+    }
+
+    private final class KeyboardStackView: UIStackView {
+        let swipeTrail = CAShapeLayer()
+    }
+
     private final class KeyPreviewView: UIView {
         private let shapeLayer = CAShapeLayer()
         private let titleLabel = UILabel()
@@ -170,8 +283,110 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    // Only lifecycle and fixed UI metadata belong in these public log messages.
+    // Never include document context, key characters, candidates, or host identifiers.
+    private static let diagnosticLogger = Logger(
+        subsystem: "com.sunny.inputmethod.hybridime.ios.keyboard",
+        category: "KeyboardDiagnostic"
+    )
+    private static let diagnosticProcessSession = UUID().uuidString
+    // Weak entries observe loaded controllers without keeping their views alive.
+    private static let diagnosticControllers = NSHashTable<KeyboardViewController>.weakObjects()
+    private let diagnosticControllerSession = UUID().uuidString
+    private var diagnosticSequence = 0
+    private weak var diagnosticButton: UIButton?
+    private var diagnosticButtonVisibility: Bool?
+    private var diagnosticPreferenceTask: Task<Void, Never>?
+    private var diagnosticOverlay: UIView?
+    private var diagnosticInsertInFlight = false
+
+    private static func physicalFootprintBytes() -> UInt64? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
+        )
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        return info.phys_footprint
+    }
+
+    private func recordMemoryTransition(_ event: String, before: UInt64?, after: UInt64?) {
+        let beforeValue = before.map { String($0) } ?? "unavailable"
+        let afterValue = after.map { String($0) } ?? "unavailable"
+        let delta: String
+        if let before, let after {
+            delta = String(Int64(clamping: after) - Int64(clamping: before))
+        } else {
+            delta = "unavailable"
+        }
+        recordDiagnostic(
+            event,
+            details: "footprintBeforeBytes=\(beforeValue) footprintAfterBytes=\(afterValue) footprintDeltaBytes=\(delta)"
+        )
+    }
+
+    deinit {
+        // UIKit can retain inputView after its controller has gone away.
+        // Transfer only app-owned UI and values to the main actor; never capture
+        // the dying controller, call its methods, or access UIKit private fields.
+        let controllerSession = diagnosticControllerSession
+        let releasedAt = Date()
+        let root = rootStack
+        let keyboard = keyboardStackView
+        let candidates = candidateStackView
+        let gesture = swipeGesture
+        let preview = keyPreview
+        let overlay = diagnosticOverlay
+        diagnosticPreferenceTask?.cancel()
+        swipeTask?.cancel()
+        Task { @MainActor in
+            autoreleasepool {
+                overlay?.removeFromSuperview()
+                preview?.removeFromSuperview()
+                gesture.acceptsStart = nil
+                gesture.removeTarget(nil, action: nil)
+                keyboard.removeGestureRecognizer(gesture)
+                keyboard.swipeTrail.removeFromSuperlayer()
+                root.detachFromInputView()
+                for stack in [candidates, keyboard, root] {
+                    for child in stack.arrangedSubviews {
+                        stack.removeArrangedSubview(child)
+                        child.removeFromSuperview()
+                    }
+                }
+            }
+            KeyboardViewController.recordControllerReleased(controllerSession, at: releasedAt)
+        }
+    }
+
+    private static func recordControllerReleased(_ controllerSession: String, at releasedAt: Date) {
+        let releaseTime = ISO8601DateFormatter().string(from: releasedAt)
+        let liveCount = diagnosticControllers.allObjects.count
+        let message = "event=controller.released pid=\(ProcessInfo.processInfo.processIdentifier) processSession=\(diagnosticProcessSession) controller=\(controllerSession) liveLoadedControllers=\(liveCount) releasedAt=\(releaseTime) appInterfaceDetached=true"
+        diagnosticLogger.notice("\(message, privacy: .public)")
+        KeyboardDiagnosticStore.shared.append(message)
+    }
+
+    private func recordDiagnostic(_ event: String, details: String = "") {
+        diagnosticSequence += 1
+        let liveCount = Self.diagnosticControllers.allObjects.count
+        let message = "event=\(event) pid=\(ProcessInfo.processInfo.processIdentifier) processSession=\(Self.diagnosticProcessSession) controller=\(diagnosticControllerSession) sequence=\(diagnosticSequence) liveLoadedControllers=\(liveCount) visible=\(isKeyboardVisible) layout=\(layoutMode) page=\(currentPage) globe=\(showsInputModeSwitchKey) \(details)"
+        Self.diagnosticLogger.notice("\(message, privacy: .public)")
+        KeyboardDiagnosticStore.shared.append(message)
+    }
+
     private var decoder: CangjieDecoder?
-    private lazy var offlineLexicon = OfflineLexicon()
+    private var loadedOfflineLexicon: OfflineLexicon?
+    private var offlineLexicon: OfflineLexicon {
+        if let loadedOfflineLexicon { return loadedOfflineLexicon }
+        let lexicon = OfflineLexicon()
+        loadedOfflineLexicon = lexicon
+        return lexicon
+    }
     private lazy var associationDictionary = KeyboardAssociationDictionary(
         lexicon: offlineLexicon
     )
@@ -179,18 +394,20 @@ final class KeyboardViewController: UIInputViewController {
     private let candidateStackView = UIStackView()
     private let compositionLabel = UILabel()
     private let candidateArea = UIStackView()
-    private let keyboardStackView = UIStackView()
-    private let rootStack = UIStackView()
-    private let keyPreview = KeyPreviewView()
+    private let keyboardStackView = KeyboardStackView()
+    private let rootStack = KeyboardRootStackView()
+    private var keyPreview: KeyPreviewView?
     private let swipeGesture = SwipeInputGestureRecognizer()
-    private let swipeTrail = CAShapeLayer()
+    private var swipeTrail: CAShapeLayer { keyboardStackView.swipeTrail }
     private var swipeLetterButtons: [String: UIButton] = [:]
     private var swipeTask: Task<Void, Never>?
     private var swipeGeneration = 0
     private var swipeIsDecoding = false
-    private let englishSwipeChecker = UITextChecker()
-    private let englishSwipeLanguage = UITextChecker.availableLanguages.first { $0 == "en_US" }
-        ?? UITextChecker.availableLanguages.first { $0.hasPrefix("en_") }
+    private lazy var englishSwipeChecker = UITextChecker()
+    private lazy var englishSwipeLanguage: String? = {
+        let languages = UITextChecker.availableLanguages
+        return languages.first { $0 == "en_US" } ?? languages.first { $0.hasPrefix("en_") }
+    }()
     private var englishSwipeWordCache: [String: Bool] = [:]
     private struct SwipeContext {
         let documentID: UUID
@@ -229,6 +446,7 @@ final class KeyboardViewController: UIInputViewController {
         let actions: [CandidateAction]
         let learned: String?
         let precedingChinese: String
+        let canonicalMatches: [SwipeCodeMatch]
     }
     private var cachedCompositionKeys: [SwipeKey] = []
     private var compositionPathCache: [String: [SwipeCodeMatch]] = [:]
@@ -236,8 +454,13 @@ final class KeyboardViewController: UIInputViewController {
     private var returnButton: UIButton?
     private weak var spaceButton: UIButton?
     private var keyboardHeightConstraint: NSLayoutConstraint?
+    private var keyboardTopConstraint: NSLayoutConstraint?
     private var layoutMode = KeyboardLayoutMode.compact
     private var hasBuiltKeyboard = false
+    // Build keys only while preparing to appear. Keep them through exit animation.
+    private var keepsKeyboardResources = false
+    private var isKeyboardVisible = false
+    private var showsInputModeSwitchKey = false
     private var buffer = ""
     private var currentCandidates: [String] = []
     private var currentCandidateActions: [CandidateAction] = []
@@ -269,12 +492,16 @@ final class KeyboardViewController: UIInputViewController {
     private var keyboardHeight: CGFloat {
         switch layoutMode {
         case .compact:
-            traitCollection.userInterfaceIdiom == .phone ? 242 : 260
+            traitCollection.userInterfaceIdiom == .phone ? 237 : 260
         case .landscapePhone:
-            187
+            204
         case .wideIPad:
             isLandscapeInterfaceOrientation ? 353 : 265
         }
+    }
+
+    private var keyboardTopInset: CGFloat {
+        layoutMode == .compact && traitCollection.userInterfaceIdiom == .phone ? 0 : 5
     }
 
     private var compactShiftDeleteKeyWidth: CGFloat {
@@ -346,30 +573,145 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        Self.diagnosticControllers.add(self)
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+        recordDiagnostic("view.loaded", details: "version=\(version) build=\(build) diagnosticFormat=9")
         hasDictationKey = false
         layoutMode = initialLayoutMode()
+        recordDiagnostic("view.initialization", details: "stage=interface.begin")
         configureInterface()
+        recordDiagnostic("view.initialization", details: "stage=interface.ready")
         configureSwipeInput()
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
             self.updateAppearance()
         }
-        rebuildKeyboard()
-        hasBuiltKeyboard = true
-        refreshComposition()
+        recordDiagnostic("view.initialization", details: "stage=input.ready")
+        // A loaded controller may never appear. Its shell is sufficient until
+        // viewWillAppear; layout/trait callbacks must not create key rows yet.
         updateAppearance()
+        recordDiagnostic("view.ready")
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        refreshDiagnosticButtonVisibility()
+        keepsKeyboardResources = true
+        recordDiagnostic("view.willAppear")
+        restoreKeyboardResourcesIfNeeded()
     }
 
     override func viewWillLayoutSubviews() {
         super.viewWillLayoutSubviews()
         updateLayoutModeIfNeeded()
+        updateInputModeSwitchKeyIfNeeded()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        isKeyboardVisible = true
+        updateInputModeSwitchKeyIfNeeded()
+        recordDiagnostic("view.appeared")
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        recordDiagnostic("view.disappeared")
+        guard !isKeyboardVisible else { return }
+        releaseHiddenKeyboardResources()
+    }
+
+    private func restoreKeyboardResourcesIfNeeded() {
+        guard !hasBuiltKeyboard else { return }
+        let before = Self.physicalFootprintBytes()
+        updateLayoutModeIfNeeded()
+        rebuildKeyboard()
+        recordDiagnostic("view.initialization", details: "stage=keyboard.ready")
+        refreshComposition()
+        recordDiagnostic("view.initialization", details: "stage=composition.ready")
+        updateAppearance()
+        let after = Self.physicalFootprintBytes()
+        recordMemoryTransition("memory.resourcesRestored", before: before, after: after)
+    }
+
+    private func releaseHiddenKeyboardResources() {
+        guard keepsKeyboardResources else { return }
+        let before = Self.physicalFootprintBytes()
+        keepsKeyboardResources = false
+        // Keep temporary UIView arrays and UIKit autoreleased objects inside
+        // this pool, then sample memory before constructing the log message.
+        autoreleasepool {
+            closeDiagnostics()
+            stopDeleteRepeat()
+            setCursorTrackpadAppearance(active: false)
+            resetCompositionState()
+            englishSwipeWordCache.removeAll(keepingCapacity: false)
+            cachedCompositionKeys.removeAll(keepingCapacity: false)
+            compositionPathCache.removeAll(keepingCapacity: false)
+            loadedOfflineLexicon?.releaseCaches()
+            Task { await SwipeDecodingWorker.shared.releaseCaches() }
+            swipeLetterButtons.removeAll(keepingCapacity: false)
+            returnButton = nil
+            spaceButton = nil
+            keyPreview?.removeFromSuperview()
+            keyPreview = nil
+            for stack in [candidateStackView, keyboardStackView] {
+                for child in stack.arrangedSubviews {
+                    stack.removeArrangedSubview(child)
+                    child.removeFromSuperview()
+                }
+            }
+            compositionLabel.text = ""
+            hasBuiltKeyboard = false
+        }
+        let after = Self.physicalFootprintBytes()
+        recordMemoryTransition("memory.resourcesReleased", before: before, after: after)
+    }
+
+    private func updateInputModeSwitchKeyIfNeeded() {
+        // Initial view construction can precede the host connection. Keep that
+        // path independent of needsInputModeSwitchKey and reconcile after appearance.
+        guard isKeyboardVisible else { return }
+        let shouldShow = needsInputModeSwitchKey
+        guard showsInputModeSwitchKey != shouldShow else { return }
+        showsInputModeSwitchKey = shouldShow
+        recordDiagnostic("globe.visibilityChanged")
+        if hasBuiltKeyboard { rebuildKeyboard() }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
+        recordDiagnostic("view.willDisappear")
+        diagnosticPreferenceTask?.cancel()
+        closeDiagnostics()
+        isKeyboardVisible = false
         cancelSwipeInput()
         stopDeleteRepeat()
         setCursorTrackpadAppearance(active: false)
         resetCompositionState()
         super.viewWillDisappear(animated)
+    }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        recordDiagnostic("memory.warning")
+        let hadSwipe = pendingSwipeContext != nil
+        cancelSwipeInput()
+        englishSwipeWordCache.removeAll(keepingCapacity: false)
+        cachedCompositionKeys.removeAll(keepingCapacity: false)
+        compositionPathCache.removeAll(keepingCapacity: false)
+        // Do not instantiate the lexicon just to clear it, or refresh candidates
+        // here: either would reload data while the system is short of memory.
+        loadedOfflineLexicon?.releaseCaches()
+        Task { await SwipeDecodingWorker.shared.releaseCaches() }
+        if hadSwipe {
+            currentCandidates.removeAll(keepingCapacity: false)
+            currentCandidateActions.removeAll(keepingCapacity: false)
+            learnedCandidate = nil
+            if isViewLoaded {
+                compositionLabel.text = ""
+                rebuildCandidateButtons()
+            }
+        }
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
@@ -542,37 +884,36 @@ final class KeyboardViewController: UIInputViewController {
             return SwipeKey(letter: letter, x: Double(frame.midX), y: Double(frame.midY))
         }
         let path = points.map { SwipePoint(x: Double($0.x), y: Double($0.y)) }
-        let words = offlineLexicon.swipeEnglishWords()
-        let codes = offlineLexicon.swipeCangjieCodes()
         swipeIsDecoding = true
         rebuildCandidateButtons()
         let generation = swipeGeneration
-        let work = Task.detached(priority: .userInitiated) {
-            let chinese = SwipePathDecoder.rankCodes(path: path, keys: keys, codes: codes, limit: 64)
-            guard !Task.isCancelled else { return ([SwipeWord](), [SwipeCodeMatch]()) }
-            let english = SwipePathDecoder.rank(path: path, keys: keys, words: words, limit: 24)
-            return (english, chinese)
-        }
-        swipeTask = Task { [weak self] in
-            let (english, chinese) = await withTaskCancellationHandler {
-                await work.value
-            } onCancel: {
-                work.cancel()
-            }
-            guard !Task.isCancelled, let self,
-                  self.swipeGeneration == generation, self.swipeContext != nil
-            else { return }
-            guard self.matchesSwipeContext(context) else {
+        swipeTask = Task(priority: .userInitiated) { [weak self] in
+            do {
+                let result = try await SwipeDecodingWorker.shared.decode(path: path, keys: keys)
+                guard !Task.isCancelled, let self, self.swipeGeneration == generation else { return }
+                guard self.canApplySwipe(context) else {
+                    self.resetCompositionState()
+                    self.refreshComposition()
+                    return
+                }
+                self.swipeIsDecoding = false
+                await self.commitDecodedSwipe(
+                    english: result.english, chinese: result.chinese,
+                    path: path, keys: keys, context: context
+                )
+                if self.swipeGeneration == generation { self.swipeTask = nil }
+            } catch {
+                guard !Task.isCancelled, let self, self.swipeGeneration == generation else { return }
                 self.resetCompositionState()
                 self.refreshComposition()
-                return
             }
-            self.swipeTask = nil
-            self.swipeIsDecoding = false
-            self.commitDecodedSwipe(
-                english: english, chinese: chinese, path: path, keys: keys, context: context
-            )
         }
+    }
+
+    private func canApplySwipe(_ context: SwipeContext) -> Bool {
+        keepsKeyboardResources && isKeyboardVisible && currentPage == .letters
+            && shiftState == context.shift && keyboardStackView.bounds.size == context.keyboardSize
+            && matchesSwipeContext(context)
     }
 
     private func isEnglishSwipeWord(_ word: String) -> Bool {
@@ -592,7 +933,7 @@ final class KeyboardViewController: UIInputViewController {
     private func commitDecodedSwipe(
         english: [SwipeWord], chinese: [SwipeCodeMatch],
         path: [SwipePoint], keys: [SwipeKey], context: SwipeContext
-    ) {
+    ) async {
         let rawLetters = SwipePathDecoder.lettersCrossed(path: path, keys: keys)
         let validEnglish = english.filter { isEnglishSwipeWord($0.text) }
         // Shift keeps recognized English capitalized. Only Shift-Space requests the
@@ -607,11 +948,11 @@ final class KeyboardViewController: UIInputViewController {
             if let word = validEnglish.first?.text, let preferred = learnedEnglishSwipeWord(for: word),
                let englishScore,
                rankedChinese.first.map({ englishScore <= $0.score + 0.03 }) ?? true {
-                commitSwipeCandidate(preferred, code: nil, rawLetters: rawLetters)
+                await commitSwipeCandidate(preferred, code: nil, rawLetters: rawLetters)
                 return
             }
             if let preferred = completeSwipeCandidate(candidates: rankedChinese, englishScore: englishScore) {
-                commitSwipeCandidate(preferred.text, code: preferred.code, rawLetters: rawLetters)
+                await commitSwipeCandidate(preferred.text, code: preferred.code, rawLetters: rawLetters)
                 return
             }
         }
@@ -629,7 +970,7 @@ final class KeyboardViewController: UIInputViewController {
         case .uppercased: text = word.prefix(1).uppercased() + word.dropFirst()
         case .capsLocked: text = word.uppercased()
         }
-        commitSwipeCandidate(text, code: nil, rawLetters: rawLetters)
+        await commitSwipeCandidate(text, code: nil, rawLetters: rawLetters)
     }
 
     private func completeSwipeCandidate(
@@ -710,7 +1051,7 @@ final class KeyboardViewController: UIInputViewController {
         SmartCandidateRanker.shared.prediction(code: word, availableCandidates: [word])?.candidate
     }
 
-    private func commitSwipeCandidate(_ text: String, code: String?, rawLetters: String) {
+    private func commitSwipeCandidate(_ text: String, code: String?, rawLetters: String) async {
         guard let context = swipeContext, matchesSwipeContext(context) else {
             resetCompositionState()
             refreshComposition()
@@ -720,10 +1061,33 @@ final class KeyboardViewController: UIInputViewController {
             && context.before?.last.map {
             $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "'")
         } == true
-        let snapshot = code.map {
-            compositionCandidates(
-                for: $0, precedingChinese: trailingChineseText(in: context.before ?? ""), mode: .swipe
+        let generation = swipeGeneration
+        let snapshot: CompositionCandidates?
+        if let code {
+            var matches: [SwipeCodeMatch] = []
+            do { matches = try await canonicalCompositionMatches(for: code) }
+            catch is CancellationError {
+                if !Task.isCancelled, swipeGeneration == generation {
+                    resetCompositionState()
+                    refreshComposition()
+                }
+                return
+            } catch {
+                // A lexicon load failure must not discard the already recognized word.
+                // Keep the primary code's candidates without geometric expansion.
+            }
+            guard !Task.isCancelled, swipeGeneration == generation else { return }
+            guard canApplySwipe(context) else {
+                resetCompositionState()
+                refreshComposition()
+                return
+            }
+            snapshot = compositionCandidates(
+                for: code, precedingChinese: trailingChineseText(in: context.before ?? ""),
+                canonicalMatches: matches
             )
+        } else {
+            snapshot = nil
         }
         resetCompositionState()
         textDocumentProxy.insertText((needsSpace ? " " : "") + text)
@@ -862,6 +1226,138 @@ final class KeyboardViewController: UIInputViewController {
         finishCommittedText(pending.insertedText, forcedLanguage: .chinese)
     }
 
+    private func refreshDiagnosticButtonVisibility() {
+        diagnosticPreferenceTask?.cancel()
+        diagnosticPreferenceTask = Task { [weak self] in
+            let isVisible = await Task.detached(priority: .utility) {
+                try? KeyboardDiagnosticPreference.read()
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            if let isVisible {
+                self.diagnosticButtonVisibility = isVisible
+            }
+            self.diagnosticButton?.isHidden = !(self.diagnosticButtonVisibility ?? KeyboardDiagnosticPreference.defaultVisibility)
+        }
+    }
+
+    private func makeDiagnosticButton(title: String, action: @escaping () -> Void) -> UIButton {
+        var configuration = UIButton.Configuration.tinted()
+        configuration.title = title
+        configuration.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
+        configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var result = attributes
+            result.font = .systemFont(ofSize: 12)
+            return result
+        }
+        let button = UIButton(configuration: configuration)
+        button.addAction(UIAction { _ in action() }, for: .touchUpInside)
+        return button
+    }
+
+    private func showDiagnostics() {
+        guard isKeyboardVisible, diagnosticButton?.isHidden == false, diagnosticOverlay == nil else { return }
+        cancelSwipeInput()
+        stopDeleteRepeat()
+        hideKeyPreview()
+        setCursorTrackpadAppearance(active: false)
+        recordDiagnostic("diagnostic.opened")
+
+        let overlay = UIView()
+        overlay.backgroundColor = .systemBackground
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+
+        let title = UILabel()
+        title.text = "鍵盤診斷"
+        title.font = .boldSystemFont(ofSize: 14)
+        let close = makeDiagnosticButton(title: "關閉") { [weak self] in
+            self?.closeDiagnostics()
+        }
+        let header = UIStackView(arrangedSubviews: [title, close])
+        header.spacing = 4
+        close.setContentHuggingPriority(.required, for: .horizontal)
+
+        let instructions = UILabel()
+        instructions.text = "請先在備忘錄開啟空白筆記。報告會插入目前輸入欄。"
+        instructions.font = .systemFont(ofSize: 11)
+        instructions.numberOfLines = 0
+
+        let reportView = UITextView()
+        reportView.topEdgeEffect.isHidden = true
+        reportView.isEditable = false
+        reportView.isSelectable = false
+        reportView.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+        reportView.text = "載入診斷紀錄中…"
+        reportView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        reportView.accessibilityLabel = "本機鍵盤診斷紀錄"
+
+        let mark = makeDiagnosticButton(title: "剛才變成注音") { [weak self, weak reportView] in
+            guard let self, let reportView else { return }
+            self.recordDiagnostic("diagnostic.problemMarked")
+            KeyboardDiagnosticStore.shared.report { [weak reportView] report in
+                guard let reportView else { return }
+                reportView.text = report
+                if !report.isEmpty {
+                    reportView.scrollRangeToVisible(NSRange(location: report.utf16.count - 1, length: 1))
+                }
+            }
+        }
+        let insert = makeDiagnosticButton(title: "插入診斷報告") { [weak self] in
+            self?.insertDiagnosticReport()
+        }
+        let actions = UIStackView(arrangedSubviews: [mark, insert])
+        actions.axis = .horizontal
+        actions.distribution = .fillEqually
+        actions.spacing = 6
+
+        let stack = UIStackView(arrangedSubviews: [header, instructions, reportView, actions])
+        stack.axis = .vertical
+        stack.spacing = 4
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        overlay.addSubview(stack)
+        view.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            overlay.topAnchor.constraint(equalTo: view.topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: overlay.leadingAnchor, constant: 6),
+            stack.trailingAnchor.constraint(equalTo: overlay.trailingAnchor, constant: -6),
+            stack.topAnchor.constraint(equalTo: overlay.topAnchor, constant: 4),
+            stack.bottomAnchor.constraint(equalTo: overlay.bottomAnchor, constant: -4),
+        ])
+        diagnosticOverlay = overlay
+        rootStack.accessibilityElementsHidden = true
+        overlay.accessibilityViewIsModal = true
+        UIAccessibility.post(notification: .screenChanged, argument: title)
+        KeyboardDiagnosticStore.shared.report { [weak reportView] report in
+            reportView?.text = report
+        }
+    }
+
+    private func insertDiagnosticReport() {
+        guard let overlay = diagnosticOverlay, isKeyboardVisible, !diagnosticInsertInFlight else { return }
+        diagnosticInsertInFlight = true
+        let documentID = textDocumentProxy.documentIdentifier
+        recordDiagnostic("diagnostic.insertRequested")
+        KeyboardDiagnosticStore.shared.report { [weak self, weak overlay] report in
+            guard let self, let overlay, self.diagnosticOverlay === overlay else { return }
+            self.diagnosticInsertInFlight = false
+            guard self.isKeyboardVisible, self.textDocumentProxy.documentIdentifier == documentID else { return }
+            self.resetCompositionState()
+            self.refreshComposition()
+            self.closeDiagnostics()
+            self.textDocumentProxy.insertText(report)
+        }
+    }
+
+    private func closeDiagnostics() {
+        guard let diagnosticOverlay else { return }
+        diagnosticOverlay.removeFromSuperview()
+        self.diagnosticOverlay = nil
+        diagnosticInsertInFlight = false
+        rootStack.accessibilityElementsHidden = false
+    }
+
     private func configureInterface() {
         view.backgroundColor = .clear
         view.isOpaque = false
@@ -896,7 +1392,19 @@ final class KeyboardViewController: UIInputViewController {
         compositionLabel.minimumScaleFactor = 0.75
         compositionLabel.heightAnchor.constraint(equalToConstant: 15).isActive = true
 
-        candidateArea.addArrangedSubview(candidateScrollView)
+        let button = makeDiagnosticButton(title: "診斷") { [weak self] in
+            self?.showDiagnostics()
+        }
+        button.isHidden = true // Wait for the saved setting on first appearance.
+        button.accessibilityLabel = "開啟鍵盤診斷"
+        let buttonWidth = button.widthAnchor.constraint(equalToConstant: 44)
+        buttonWidth.priority = .defaultHigh
+        buttonWidth.isActive = true
+        diagnosticButton = button
+
+        let candidateHeader = UIStackView(arrangedSubviews: [candidateScrollView, button])
+        candidateHeader.spacing = 2
+        candidateArea.addArrangedSubview(candidateHeader)
         candidateArea.addArrangedSubview(compositionLabel)
         candidateArea.axis = .vertical
         candidateArea.spacing = 1
@@ -914,23 +1422,24 @@ final class KeyboardViewController: UIInputViewController {
         rootStack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(rootStack)
 
-        keyPreview.isHidden = true
-        view.addSubview(keyPreview)
-
         let heightConstraint = view.heightAnchor.constraint(equalToConstant: keyboardHeight)
         heightConstraint.priority = .required
-        heightConstraint.isActive = true
         keyboardHeightConstraint = heightConstraint
+        let topConstraint = rootStack.topAnchor.constraint(equalTo: view.topAnchor, constant: keyboardTopInset)
+        keyboardTopConstraint = topConstraint
 
-        NSLayoutConstraint.activate([
+        rootStack.attachmentConstraints = [
+            heightConstraint,
             rootStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 3),
             rootStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -3),
-            rootStack.topAnchor.constraint(equalTo: view.topAnchor, constant: 5),
+            topConstraint,
             rootStack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -5),
-        ])
+        ]
+        NSLayoutConstraint.activate(rootStack.attachmentConstraints)
     }
 
     private func rebuildKeyboard() {
+        guard keepsKeyboardResources else { return }
         let hadSwipe = pendingSwipeContext != nil
         cancelSwipeInput()
         swipeLetterButtons.removeAll()
@@ -995,6 +1504,7 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         keyboardStackView.addArrangedSubview(makeBottomRow())
+        hasBuiltKeyboard = true
     }
 
     private func updateLayoutModeIfNeeded() {
@@ -1010,14 +1520,20 @@ final class KeyboardViewController: UIInputViewController {
             nextMode = .compact
         }
 
-        guard layoutMode != nextMode else {
-            let nextHeight = keyboardHeight
-            if keyboardHeightConstraint?.constant != nextHeight {
-                keyboardHeightConstraint?.constant = nextHeight
-            }
-            return
-        }
+        let layoutChanged = layoutMode != nextMode
         layoutMode = nextMode
+
+        let nextHeight = keyboardHeight
+        if keyboardHeightConstraint?.constant != nextHeight {
+            keyboardHeightConstraint?.constant = nextHeight
+        }
+        let nextTopInset = keyboardTopInset
+        if keyboardTopConstraint?.constant != nextTopInset {
+            keyboardTopConstraint?.constant = nextTopInset
+        }
+
+        guard layoutChanged else { return }
+        recordDiagnostic("layout.changed")
         guard hasBuiltKeyboard else { return }
         rebuildKeyboard()
     }
@@ -1656,7 +2172,7 @@ final class KeyboardViewController: UIInputViewController {
             return makeWideIPadBottomRow()
         }
 
-        if !needsInputModeSwitchKey {
+        if !showsInputModeSwitchKey {
             return makeCenteredCompactBottomRow()
         }
 
@@ -1673,7 +2189,7 @@ final class KeyboardViewController: UIInputViewController {
         pageButton.widthAnchor.constraint(equalToConstant: compactPageKeyWidth).isActive = true
         row.addArrangedSubview(pageButton)
 
-        if needsInputModeSwitchKey {
+        if showsInputModeSwitchKey {
             let inputModeButton = makeInputModeButton()
             inputModeButton.widthAnchor.constraint(equalToConstant: 44).isActive = true
             row.addArrangedSubview(inputModeButton)
@@ -1829,6 +2345,20 @@ final class KeyboardViewController: UIInputViewController {
         return pageButton
     }
 
+    @objc private func handleDiagnosticInputModeList(from view: UIView, with event: UIEvent) {
+        // Keep forwarding every event, including moves, to preserve UIKit's menu handling.
+        // Only log boundaries so a long press/drag does not flood the log.
+        if let touches = event.allTouches {
+            let phases = Set(touches.map { $0.phase.rawValue })
+            for phase in phases.sorted() where phase == UITouch.Phase.began.rawValue
+                || phase == UITouch.Phase.ended.rawValue
+                || phase == UITouch.Phase.cancelled.rawValue {
+                recordDiagnostic("globe.touch", details: "phase=\(phase)")
+            }
+        }
+        handleInputModeList(from: view, with: event)
+    }
+
     private func makeInputModeButton() -> UIButton {
         let inputModeButton = makeIconKey(
             systemName: "globe",
@@ -1837,7 +2367,7 @@ final class KeyboardViewController: UIInputViewController {
         )
         inputModeButton.addTarget(
             self,
-            action: #selector(handleInputModeList(from:with:)),
+            action: #selector(handleDiagnosticInputModeList(from:with:)),
             for: .allTouchEvents
         )
         return inputModeButton
@@ -1913,13 +2443,16 @@ final class KeyboardViewController: UIInputViewController {
         configuration.baseForegroundColor = .label
         configuration.background.backgroundColor = keyColor(for: role)
         configuration   .background.cornerRadius = controlKeyCornerRadius(for: role)
+        // The button retains this transformer. Capture the computed font rather
+        // than self, which owns the button through the keyboard view hierarchy.
+        let titleFont = UIFont.systemFont(
+            ofSize: controlKeyFontSize(fontSize, for: role),
+            weight: .regular
+        )
         configuration.titleTextAttributesTransformer =
             UIConfigurationTextAttributesTransformer { attributes in
                 var attributes = attributes
-                attributes.font = .systemFont(
-                    ofSize: self.controlKeyFontSize(fontSize, for: role),
-                    weight: .regular
-                )
+                attributes.font = titleFont
                 return attributes
             }
 
@@ -2006,6 +2539,15 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func showKeyPreview(for button: UIButton, title: String, subtitle: String?) {
+        guard keepsKeyboardResources, hasBuiltKeyboard else { return }
+        let keyPreview: KeyPreviewView
+        if let existing = self.keyPreview {
+            keyPreview = existing
+        } else {
+            keyPreview = KeyPreviewView()
+            self.keyPreview = keyPreview
+            view.addSubview(keyPreview)
+        }
         let sourceFrame = button.convert(button.bounds, to: view)
         let previewWidth: CGFloat
         if layoutMode == .landscapePhone {
@@ -2036,7 +2578,7 @@ final class KeyboardViewController: UIInputViewController {
 
     @objc
     private func hideKeyPreview() {
-        keyPreview.isHidden = true
+        keyPreview?.isHidden = true
     }
 
     private func makeIconKey(
@@ -2128,7 +2670,9 @@ final class KeyboardViewController: UIInputViewController {
         if page != currentPage {
             resetCompositionState()
         }
+        let pageChanged = currentPage != page
         currentPage = page
+        if pageChanged { recordDiagnostic("page.changed") }
         if page != .letters {
             shiftState = .lowercased
         }
@@ -2593,10 +3137,21 @@ final class KeyboardViewController: UIInputViewController {
             rebuildKeyboard()
         }
         if let pending {
-            let snapshot = compositionCandidates(
-                for: code, precedingChinese: pending.snapshot.precedingChinese, mode: .swipe
-            )
-            _ = showSwipeReplacements(for: pending.insertedText, snapshot: snapshot)
+            let keys = compositionKeys()
+            if keys == cachedCompositionKeys, let matches = compositionPathCache[code.lowercased()] {
+                let snapshot = compositionCandidates(
+                    for: code, precedingChinese: pending.snapshot.precedingChinese,
+                    canonicalMatches: matches
+                )
+                _ = showSwipeReplacements(for: pending.insertedText, snapshot: snapshot)
+            } else {
+                let fallback = compositionCandidates(
+                    for: code, precedingChinese: pending.snapshot.precedingChinese,
+                    canonicalMatches: pending.snapshot.canonicalMatches
+                )
+                _ = showSwipeReplacements(for: pending.insertedText, snapshot: fallback)
+                refreshForgottenSwipeCandidates(code: code)
+            }
         } else {
             refreshComposition()
         }
@@ -2706,7 +3261,7 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         let snapshot = compositionCandidates(
-            for: buffer, precedingChinese: chineseTextBeforeComposition(), mode: .typed
+            for: buffer, precedingChinese: chineseTextBeforeComposition()
         )
         currentCandidateActions = snapshot.actions
         currentCandidates = snapshot.actions.map(\.text)
@@ -2717,38 +3272,70 @@ final class KeyboardViewController: UIInputViewController {
         rebuildCandidateButtons()
     }
 
-    private func canonicalCompositionMatches(for code: String) -> [SwipeCodeMatch] {
-        guard (2...5).contains(code.count) else { return [] }
-        let keys = swipeLetterButtons.keys.sorted().compactMap { letter -> SwipeKey? in
+    private func compositionKeys() -> [SwipeKey] {
+        swipeLetterButtons.keys.sorted().compactMap { letter -> SwipeKey? in
             guard let button = swipeLetterButtons[letter] else { return nil }
             let frame = button.convert(button.bounds, to: keyboardStackView)
             guard frame.width > 0, frame.height > 0 else { return nil }
             return SwipeKey(letter: letter, x: Double(frame.midX), y: Double(frame.midY))
         }
+    }
+
+    private func canonicalCompositionMatches(for code: String) async throws -> [SwipeCodeMatch] {
+        try Task.checkCancellation()
+        guard (2...5).contains(code.count) else { return [] }
+        let keys = compositionKeys()
         if keys != cachedCompositionKeys {
             cachedCompositionKeys = keys
             compositionPathCache.removeAll()
         }
         if let cached = compositionPathCache[code.lowercased()] { return cached }
-        let centers = Dictionary(uniqueKeysWithValues: keys.map { ($0.letter, SwipePoint(x: $0.x, y: $0.y)) })
-        let path = code.lowercased().compactMap { centers[String($0)] }
-        guard path.count == code.count else { return [] }
-        let matches = SwipePathDecoder.rankCodes(
-            path: path, keys: keys, codes: offlineLexicon.swipeCangjieCodes(), limit: 64
-        )
+        let generation = swipeGeneration
+        let matches = try await SwipeDecodingWorker.shared.canonicalMatches(for: code, keys: keys)
+        try Task.checkCancellation()
+        guard swipeGeneration == generation, keepsKeyboardResources,
+              compositionKeys() == keys else { throw CancellationError() }
         if compositionPathCache.count >= 16 { compositionPathCache.removeAll() }
         compositionPathCache[code.lowercased()] = matches
         return matches
     }
 
-    private enum CompositionInputMode {
-        case typed
-        case swipe
+    /// Refresh only the candidate UI after forgetting; never replace host text asynchronously.
+    private func refreshForgottenSwipeCandidates(code: String) {
+        guard let pending = pendingSwipeReplacement else { return }
+        swipeTask?.cancel()
+        swipeGeneration += 1
+        let generation = swipeGeneration
+        swipeTask = Task { [weak self] in
+            defer {
+                if let self, self.swipeGeneration == generation { self.swipeTask = nil }
+            }
+            do {
+                let keys = self?.compositionKeys() ?? []
+                let matches = try await SwipeDecodingWorker.shared.canonicalMatches(for: code, keys: keys)
+                guard !Task.isCancelled, let self, self.swipeGeneration == generation,
+                      self.canApplySwipe(pending.context), self.compositionKeys() == keys,
+                      self.pendingSwipeReplacement?.insertedText == pending.insertedText else { return }
+                if self.cachedCompositionKeys != keys {
+                    self.compositionPathCache.removeAll()
+                    self.cachedCompositionKeys = keys
+                }
+                if self.compositionPathCache.count >= 16 { self.compositionPathCache.removeAll() }
+                self.compositionPathCache[code.lowercased()] = matches
+                let snapshot = self.compositionCandidates(
+                    for: code, precedingChinese: pending.snapshot.precedingChinese,
+                    canonicalMatches: matches
+                )
+                _ = self.showSwipeReplacements(for: pending.insertedText, snapshot: snapshot)
+            } catch {
+                // The fresh learning snapshot remains usable if geometric refresh fails.
+            }
+        }
     }
 
     /// Typed input follows decoder order; swipes also offer repeated-root and nearby codes.
     private func compositionCandidates(
-        for code: String, precedingChinese: String, mode: CompositionInputMode
+        for code: String, precedingChinese: String, canonicalMatches: [SwipeCodeMatch] = []
     ) -> CompositionCandidates {
         let hasCangjieCode = code.count <= 5
         let staticCangjieCandidates = hasCangjieCode
@@ -2766,7 +3353,7 @@ final class KeyboardViewController: UIInputViewController {
             rankedCangjieCandidates,
             limit: 10
         ) ?? []
-        let matches = mode == .swipe ? canonicalCompositionMatches(for: code) : []
+        let matches = canonicalMatches
         let expanded = rankedCompleteSwipeCandidates(matches: matches, includingNearby: true)
         // Preserve the primary code's first character, including the committed character,
         // before alternatives such as mks → 功 and mmks → 勁.
@@ -2776,6 +3363,7 @@ final class KeyboardViewController: UIInputViewController {
             limit: 10
         )
         var actions = candidateActions(
+            code: code,
             dictionaryCandidates: dictionaryCandidates,
             cangjieCandidates: cangjieCandidates,
             precedingChinese: precedingChinese,
@@ -2811,10 +3399,14 @@ final class KeyboardViewController: UIInputViewController {
                 learned = nil
             }
         }
-        return CompositionCandidates(actions: actions, learned: learned, precedingChinese: precedingChinese)
+        return CompositionCandidates(
+            actions: actions, learned: learned, precedingChinese: precedingChinese,
+            canonicalMatches: canonicalMatches
+        )
     }
 
     private func candidateActions(
+        code: String,
         dictionaryCandidates: [String],
         cangjieCandidates: [CangjieCandidate],
         precedingChinese: String,
@@ -2831,12 +3423,8 @@ final class KeyboardViewController: UIInputViewController {
             result.append(action)
         }
 
-        // Exact English dictionary matches should stay ahead of geometric Cangjie
-        // alternatives, including when the candidate count is bounded.
-        for candidate in dictionaryCandidates {
-            append(.dictionary(candidate))
-        }
-        for candidate in cangjieCandidates where result.count < limit {
+        func appendCangjie(_ candidate: CangjieCandidate) {
+            guard result.count < limit, !seen.contains(candidate.text) else { return }
             append(.cangjie(candidate.text, code: candidate.code))
             let lookup = longestTranslationLookup(
                 precedingChinese: precedingChinese,
@@ -2850,6 +3438,19 @@ final class KeyboardViewController: UIInputViewController {
                     )
                 )
             }
+        }
+
+        // Exact Cangjie codes precede English translations; prefix and geometric
+        // alternatives follow them. Preserve the ranker's order within each group.
+        let normalizedCode = code.lowercased()
+        for candidate in cangjieCandidates where candidate.code.lowercased() == normalizedCode {
+            appendCangjie(candidate)
+        }
+        for candidate in dictionaryCandidates {
+            append(.dictionary(candidate))
+        }
+        for candidate in cangjieCandidates where candidate.code.lowercased() != normalizedCode {
+            appendCangjie(candidate)
         }
         translations.forEach { append($0) }
         return result
@@ -3049,6 +3650,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func rebuildCandidateButtons() {
+        guard keepsKeyboardResources else { return }
         candidateStackView.arrangedSubviews.forEach { arrangedView in
             candidateStackView.removeArrangedSubview(arrangedView)
             arrangedView.removeFromSuperview()

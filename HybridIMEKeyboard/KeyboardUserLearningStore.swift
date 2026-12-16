@@ -243,6 +243,34 @@ final class KeyboardUserLearningStore {
         )
     }
 
+    func recordEmojiSelection(_ emoji: String) {
+        execute(
+            """
+            INSERT INTO emoji_usage(emoji, selection_count, last_used)
+            VALUES (?, 1, ?)
+            ON CONFLICT(emoji) DO UPDATE SET
+                selection_count = emoji_usage.selection_count + 1,
+                last_used = excluded.last_used
+            """,
+            strings: [emoji],
+            double: Date().timeIntervalSince1970
+        )
+    }
+
+    func frequentlyUsedEmoji() -> [String] {
+        queryRows(
+            """
+            SELECT emoji FROM emoji_usage
+            ORDER BY selection_count DESC, last_used DESC, emoji ASC LIMIT 30
+            """,
+            strings: []
+        ).compactMap(\.first)
+    }
+
+    func forgetEmoji(_ emoji: String) -> Bool {
+        execute("DELETE FROM emoji_usage WHERE emoji = ?", strings: [emoji])
+    }
+
     private func openDatabase(at url: URL?) {
         guard let url else {
             NSLog("HybridIMEKeyboard could not create the user learning directory")
@@ -285,6 +313,11 @@ final class KeyboardUserLearningStore {
                 position INTEGER NOT NULL,
                 PRIMARY KEY(context, candidate)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS emoji_usage (
+                emoji TEXT NOT NULL PRIMARY KEY,
+                selection_count INTEGER NOT NULL,
+                last_used REAL NOT NULL
+            ) WITHOUT ROWID;
             """,
             nil,
             nil,
@@ -302,7 +335,7 @@ final class KeyboardUserLearningStore {
                 nil
             )
         }
-        sqlite3_exec(database, "PRAGMA user_version = 2", nil, nil, nil)
+        sqlite3_exec(database, "PRAGMA user_version = 3", nil, nil, nil)
         sqlite3_exec(database, "COMMIT", nil, nil, nil)
     }
 
@@ -330,20 +363,21 @@ final class KeyboardUserLearningStore {
         return max(Date().timeIntervalSince1970, previous.nextUp)
     }
 
+    @discardableResult
     private func execute(
         _ sql: String,
         strings: [String],
         integer: Int? = nil,
         double: Double? = nil
-    ) {
-        guard let database else { return }
+    ) -> Bool {
+        guard let database else { return false }
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
-            return
+            return false
         }
         defer { sqlite3_finalize(statement) }
         bind(strings: strings, integer: integer, double: double, to: statement)
-        sqlite3_step(statement)
+        return sqlite3_step(statement) == SQLITE_DONE
     }
 
     private func scalarText(_ sql: String, strings: [String]) -> String? {

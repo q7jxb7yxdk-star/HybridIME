@@ -299,6 +299,7 @@ final class KeyboardViewController: UIInputViewController {
     private var diagnosticButtonVisibility: Bool?
     private var diagnosticPreferenceTask: Task<Void, Never>?
     private var diagnosticOverlay: UIView?
+    private var emojiPanel: EmojiPanelView?
     private var diagnosticInsertInFlight = false
 
     private static func physicalFootprintBytes() -> UInt64? {
@@ -713,6 +714,7 @@ final class KeyboardViewController: UIInputViewController {
         recordDiagnostic("view.willDisappear")
         diagnosticPreferenceTask?.cancel()
         closeDiagnostics()
+        closeEmojiPanel(restoreAccessibilityFocus: false)
         isKeyboardVisible = false
         clipboardPasteRequest = nil
         clipboardPreviewTask?.cancel()
@@ -729,6 +731,7 @@ final class KeyboardViewController: UIInputViewController {
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         recordDiagnostic("memory.warning")
+        closeEmojiPanel()
         let hadSwipe = pendingSwipeContext != nil
         cancelSwipeInput()
         englishSwipeWordCache.removeAll(keepingCapacity: false)
@@ -1626,13 +1629,19 @@ final class KeyboardViewController: UIInputViewController {
         let leftShiftButton = makeShiftButton()
         let rightShiftButton = makeShiftButton()
         let commaButton = makeWidePunctuationButton(",", alternateKey: "!")
-        let periodButton = makeWidePunctuationButton(".", alternateKey: "?")
+        let emojiOrQuestionButton: UIButton
+        if shiftState == .lowercased {
+            emojiOrQuestionButton = makeEmojiButton(height: wideIPadKeyHeight)
+            installAlternateFlick(on: emojiOrQuestionButton, alternate: "?")
+        } else {
+            emojiOrQuestionButton = makeWidePunctuationButton(".", alternateKey: "?")
+        }
         keyboardStackView.addArrangedSubview(
             makeWideIPadLetterRow(
                 letterRows[2],
                 leadingControls: [leftShiftButton],
                 trailingControls: [rightShiftButton],
-                trailingKeyButtons: [commaButton, periodButton],
+                trailingKeyButtons: [commaButton, emojiOrQuestionButton],
                 leadingControlWidthMultipliers: [1],
                 trailingControlWidthMultipliers: [1.25]
             )
@@ -2011,6 +2020,7 @@ final class KeyboardViewController: UIInputViewController {
     ) {
         button.viewWithTag(WideSymbolViewTag.labels)?.isHidden = isActive
         button.viewWithTag(WideSymbolViewTag.alternatePreview)?.isHidden = !isActive
+        button.imageView?.alpha = isActive ? 0 : 1
         button.isHighlighted = isActive
     }
 
@@ -2246,13 +2256,7 @@ final class KeyboardViewController: UIInputViewController {
         let spaceButton = makeSpaceButton()
         row.addArrangedSubview(spaceButton)
 
-        for punctuation in [",", "."] {
-            let button = makeKey(title: punctuation, role: .character)
-            button.addAction(
-                UIAction { [weak self] _ in self?.enterSymbol(punctuation) },
-                for: .touchUpInside
-            )
-            installKeyPreview(on: button, title: punctuation)
+        for button in [makePunctuationButton(","), makeEmojiButton()] {
             button.widthAnchor.constraint(
                 equalToConstant: compactPageKeyWidth
             ).isActive = true
@@ -2275,25 +2279,12 @@ final class KeyboardViewController: UIInputViewController {
             : KeyboardPage.letters
         let pageButton = makePageButton(title: pageTitle, destination: pageDestination)
 
-        let commaButton = makeKey(title: ",", role: .character)
-        commaButton.addAction(
-            UIAction { [weak self] _ in self?.enterSymbol(",") },
-            for: .touchUpInside
-        )
-        installKeyPreview(on: commaButton, title: ",")
-
+        let commaButton = makePunctuationButton(",")
         let spaceButton = makeSpaceButton(minimumWidth: 44)
-
-        let periodButton = makeKey(title: ".", role: .character)
-        periodButton.addAction(
-            UIAction { [weak self] _ in self?.enterSymbol(".") },
-            for: .touchUpInside
-        )
-        installKeyPreview(on: periodButton, title: ".")
-
+        let emojiButton = makeEmojiButton()
         let returnButton = makeReturnButton()
 
-        let buttons = [pageButton, commaButton, spaceButton, periodButton, returnButton]
+        let buttons = [pageButton, commaButton, spaceButton, emojiButton, returnButton]
         buttons.forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             row.addSubview($0)
@@ -2311,7 +2302,7 @@ final class KeyboardViewController: UIInputViewController {
             commaButton.widthAnchor.constraint(equalToConstant: compactPageKeyWidth),
 
             spaceButton.leadingAnchor.constraint(equalTo: commaButton.trailingAnchor, constant: 5),
-            spaceButton.trailingAnchor.constraint(equalTo: periodButton.leadingAnchor, constant: -5),
+            spaceButton.trailingAnchor.constraint(equalTo: emojiButton.leadingAnchor, constant: -5),
             spaceButton.topAnchor.constraint(equalTo: row.topAnchor),
             spaceButton.bottomAnchor.constraint(equalTo: row.bottomAnchor),
 
@@ -2320,13 +2311,68 @@ final class KeyboardViewController: UIInputViewController {
             returnButton.bottomAnchor.constraint(equalTo: row.bottomAnchor),
             returnButton.widthAnchor.constraint(equalToConstant: compactPageKeyWidth),
 
-            periodButton.trailingAnchor.constraint(equalTo: returnButton.leadingAnchor, constant: -5),
-            periodButton.topAnchor.constraint(equalTo: row.topAnchor),
-            periodButton.bottomAnchor.constraint(equalTo: row.bottomAnchor),
-            periodButton.widthAnchor.constraint(equalToConstant: compactPageKeyWidth),
+            emojiButton.trailingAnchor.constraint(equalTo: returnButton.leadingAnchor, constant: -5),
+            emojiButton.topAnchor.constraint(equalTo: row.topAnchor),
+            emojiButton.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+            emojiButton.widthAnchor.constraint(equalToConstant: compactPageKeyWidth),
         ])
 
         return row
+    }
+
+    private func makePunctuationButton(_ punctuation: String) -> UIButton {
+        let button = makeKey(title: punctuation, role: .character)
+        button.addAction(
+            UIAction { [weak self] _ in self?.enterSymbol(punctuation) },
+            for: .touchUpInside
+        )
+        installKeyPreview(on: button, title: punctuation)
+        return button
+    }
+
+    private func makeEmojiButton(height: CGFloat? = nil) -> UIButton {
+        let button = makeIconKey(
+            systemName: "face.smiling",
+            accessibilityLabel: "表情符號",
+            role: .character,
+            height: height
+        )
+        button.addAction(UIAction { [weak self] _ in self?.showEmojiPanel() }, for: .touchUpInside)
+        return button
+    }
+
+    private func showEmojiPanel() {
+        guard isKeyboardVisible, emojiPanel == nil, diagnosticOverlay == nil,
+              let panel = EmojiPanelView(
+                onSelect: { [weak self] emoji in self?.enterSymbol(emoji) },
+                onClose: { [weak self] in self?.closeEmojiPanel() }
+              )
+        else { return }
+
+        stopDeleteRepeat()
+        hideKeyPreview()
+        setCursorTrackpadAppearance(active: false)
+        emojiPanel = panel
+        rootStack.isHidden = true
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(panel)
+        NSLayoutConstraint.activate([
+            panel.topAnchor.constraint(equalTo: view.topAnchor),
+            panel.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            panel.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            panel.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+        panel.focusCloseButton()
+    }
+
+    private func closeEmojiPanel(restoreAccessibilityFocus: Bool = true) {
+        guard let emojiPanel else { return }
+        emojiPanel.removeFromSuperview()
+        self.emojiPanel = nil
+        rootStack.isHidden = false
+        if restoreAccessibilityFocus {
+            UIAccessibility.post(notification: .screenChanged, argument: nil)
+        }
     }
 
     private func makeWideIPadBottomRow() -> UIView {

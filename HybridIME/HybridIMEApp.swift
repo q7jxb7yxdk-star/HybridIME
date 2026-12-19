@@ -57,11 +57,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 forName: NSWorkspace.didDeactivateApplicationNotification,
                 object: nil,
                 queue: .main
-            ) { _ in
+            ) { notification in
                 MainActor.assumeIsolated {
                     CandidateWindowController.shared.hide()
+                    if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                        MacClipboardWindowController.shared.applicationDidDeactivate(pid: app.processIdentifier)
+                    }
                 }
             }
+        MacClipboardWindowController.shared.start()
         InputResources.shared.preload()
     }
 

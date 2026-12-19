@@ -1,109 +1,45 @@
 import UIKit
+import SwiftUI
 import OSLog
 import Darwin
 import UniformTypeIdentifiers
 
-private final class KeyboardDiagnosticStore: @unchecked Sendable {
-    static let shared = KeyboardDiagnosticStore()
+enum KeyboardClipboardStorage {
+    private static let queue = DispatchQueue(label: "com.sunny.inputmethod.hybridime.keyboard-clipboard", qos: .utility)
 
-    private let queue = DispatchQueue(label: "com.sunny.inputmethod.hybridime.keyboard-diagnostics", qos: .utility)
-    // Storage and timestamps are confined to queue.
-    private lazy var disk = KeyboardDiagnosticDiskStorage()
-
-    private init() {}
-
-    func append(_ message: String) {
-        let eventTime = Date()
-        queue.async {
-            autoreleasepool { self.disk.append(message, at: eventTime) }
+    static func perform<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: autoreleasepool(invoking: work)) }
         }
-    }
-
-    func report(completion: @escaping @MainActor @Sendable (String) -> Void) {
-        queue.async {
-            let report = autoreleasepool { self.disk.report() }
-            DispatchQueue.main.async { completion(report) }
-        }
-    }
-}
-
-private final class KeyboardDiagnosticDiskStorage {
-    private static let fileLimit = 32 * 1024
-    private let directory: URL?
-    private let timestamp = ISO8601DateFormatter()
-    private var storageFailed = false
-
-    init() {
-        do {
-            let support = try FileManager.default.url(
-                for: .applicationSupportDirectory, in: .userDomainMask,
-                appropriateFor: nil, create: true
-            )
-            var folder = support.appendingPathComponent("KeyboardDiagnostics", isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try folder.setResourceValues(values)
-            directory = folder
-        } catch {
-            directory = nil
-            storageFailed = true
-        }
-    }
-
-    private func read(_ name: String, in directory: URL) throws -> Data {
-        do {
-            let file = try FileHandle(forReadingFrom: directory.appendingPathComponent(name))
-            defer { try? file.close() }
-            return try file.read(upToCount: Self.fileLimit) ?? Data()
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-            return Data()
-        }
-    }
-
-    func append(_ message: String, at eventTime: Date) {
-        guard let directory else { return }
-        let line = Data("\(timestamp.string(from: eventTime)) \(message)\n".utf8)
-        guard line.count <= Self.fileLimit else { return }
-        do {
-            var current = try read("current.log", in: directory)
-            if current.count + line.count > Self.fileLimit {
-                try current.write(to: directory.appendingPathComponent("previous.log"), options: .atomic)
-                current.removeAll(keepingCapacity: false)
-            }
-            current.append(line)
-            try current.write(to: directory.appendingPathComponent("current.log"), options: .atomic)
-            storageFailed = false
-        } catch {
-            storageFailed = true
-        }
-    }
-
-    func report() -> String {
-        var history = ""
-        if let directory {
-            do {
-                let previous = try read("previous.log", in: directory)
-                let current = try read("current.log", in: directory)
-                history = String(decoding: previous + current, as: UTF8.self)
-            } catch {
-                storageFailed = true
-            }
-        }
-        let status = storageFailed
-            ? "本機日誌讀寫失敗，紀錄可能不完整。"
-            : "最多保留兩份各 32 KiB 的近期紀錄；時間為 UTC。"
-        return "HybridIME 鍵盤診斷\n匯出時間：\(timestamp.string(from: Date()))\n\(status)\n不含輸入文字或候選；問題標記時間是回報時間。\n\n\(history)"
     }
 }
 
 @MainActor
 final class KeyboardViewController: UIInputViewController {
+    private final class ClipboardHistoryButton: UIButton {
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            let gapBelowButton = CGRect(x: bounds.minX, y: bounds.maxY, width: bounds.width, height: 5)
+            return super.point(inside: point, with: event) || gapBelowButton.contains(point)
+        }
+    }
+
     private final class KeyboardRootStackView: UIStackView {
         // Only constraints installed by this controller, including its height.
         // Keep them with the root so deinit can transfer one actor-isolated
         // resource to cleanup without retaining the controller or its inputView.
         var attachmentConstraints: [NSLayoutConstraint] = []
+        weak var clipboardHistoryButton: ClipboardHistoryButton?
+
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            let hit = super.hitTest(point, with: event)
+            // The gap is outside the candidate row. Keep normal hits on other controls.
+            guard hit == nil || hit === self,
+                  !isHidden, isUserInteractionEnabled, alpha >= 0.01, bounds.contains(point),
+                  let button = clipboardHistoryButton, button.isEnabled,
+                  let buttonHit = button.hitTest(button.convert(point, from: self), with: event)
+            else { return hit }
+            return buttonHit
+        }
 
         func detachFromInputView() {
             NSLayoutConstraint.deactivate(attachmentConstraints)
@@ -295,6 +231,7 @@ final class KeyboardViewController: UIInputViewController {
     private static let diagnosticControllers = NSHashTable<KeyboardViewController>.weakObjects()
     private let diagnosticControllerSession = UUID().uuidString
     private var diagnosticSequence = 0
+    private var sharesDiagnosticsWithApp = false
     private weak var diagnosticButton: UIButton?
     private var diagnosticButtonVisibility: Bool?
     private var diagnosticPreferenceTask: Task<Void, Never>?
@@ -337,6 +274,7 @@ final class KeyboardViewController: UIInputViewController {
         // the dying controller, call its methods, or access UIKit private fields.
         let controllerSession = diagnosticControllerSession
         let releasedAt = Date()
+        let shareWithApp = sharesDiagnosticsWithApp
         let root = rootStack
         let keyboard = keyboardStackView
         let candidates = candidateStackView
@@ -344,6 +282,9 @@ final class KeyboardViewController: UIInputViewController {
         let preview = keyPreview
         let overlay = diagnosticOverlay
         diagnosticPreferenceTask?.cancel()
+        clipboardCaptureTask?.cancel()
+        clipboardCloudSyncTask?.cancel()
+        clipboardCloudRefreshTask?.cancel()
         swipeTask?.cancel()
         Task { @MainActor in
             autoreleasepool {
@@ -361,16 +302,16 @@ final class KeyboardViewController: UIInputViewController {
                     }
                 }
             }
-            KeyboardViewController.recordControllerReleased(controllerSession, at: releasedAt)
+            KeyboardViewController.recordControllerReleased(controllerSession, at: releasedAt, shareWithApp: shareWithApp)
         }
     }
 
-    private static func recordControllerReleased(_ controllerSession: String, at releasedAt: Date) {
+    private static func recordControllerReleased(_ controllerSession: String, at releasedAt: Date, shareWithApp: Bool) {
         let releaseTime = ISO8601DateFormatter().string(from: releasedAt)
         let liveCount = diagnosticControllers.allObjects.count
         let message = "event=controller.released pid=\(ProcessInfo.processInfo.processIdentifier) processSession=\(diagnosticProcessSession) controller=\(controllerSession) liveLoadedControllers=\(liveCount) releasedAt=\(releaseTime) appInterfaceDetached=true"
         diagnosticLogger.notice("\(message, privacy: .public)")
-        KeyboardDiagnosticStore.shared.append(message)
+        KeyboardDiagnosticStore.shared.append(message, shareWithApp: shareWithApp)
     }
 
     private func recordDiagnostic(_ event: String, details: String = "") {
@@ -378,7 +319,11 @@ final class KeyboardViewController: UIInputViewController {
         let liveCount = Self.diagnosticControllers.allObjects.count
         let message = "event=\(event) pid=\(ProcessInfo.processInfo.processIdentifier) processSession=\(Self.diagnosticProcessSession) controller=\(diagnosticControllerSession) sequence=\(diagnosticSequence) liveLoadedControllers=\(liveCount) visible=\(isKeyboardVisible) layout=\(layoutMode) page=\(currentPage) globe=\(showsInputModeSwitchKey) \(details)"
         Self.diagnosticLogger.notice("\(message, privacy: .public)")
-        KeyboardDiagnosticStore.shared.append(message)
+        KeyboardDiagnosticStore.shared.append(message, shareWithApp: sharesDiagnosticsWithApp)
+    }
+
+    private func elapsedMilliseconds(since start: DispatchTime) -> UInt64 {
+        (DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
     }
 
     private var decoder: CangjieDecoder?
@@ -418,6 +363,26 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private weak var clipboardCandidateControl: UIControl?
+    private var clipboardHistoryButton: UIButton? { rootStack.clipboardHistoryButton }
+    private var clipboardPanel: UIHostingController<ClipboardHistoryPanel>?
+    private var clipboardCloudSyncTask: Task<Void, Never>?
+    private var clipboardCloudRefreshTask: Task<Void, Never>?
+    private var clipboardCloudSyncNeedsFollowUp = false
+    private var clipboardDraft: ClipboardDraft?
+    private var clipboardDraftBar: UIStackView?
+    private var clipboardDraftLabel: UILabel?
+    private static let clipboardImageNoticeText = "請在輸入欄長按，點選貼上。"
+    private var clipboardImageNoticeChangeCount: Int?
+    private var clipboardImageCopyInProgress = false
+
+    private var typingDocument: any UITextDocumentProxy {
+        if let clipboardDraft { return clipboardDraft }
+        return textDocumentProxy
+    }
+    private let clipboardCapture = ClipboardHistoryCapture()
+    private var clipboardCaptureTimer: Timer?
+    private var clipboardCaptureTask: Task<Void, Never>?
+    private var clipboardCaptureChangeCount: Int?
     private var clipboardPreview: ClipboardPreview?
     private var attemptedClipboardChangeCount: Int?
     private var clipboardPreviewTask: Task<Void, Never>?
@@ -520,6 +485,15 @@ final class KeyboardViewController: UIInputViewController {
     private let cursorFeedbackGenerator = UISelectionFeedbackGenerator()
 
     private var keyboardHeight: CGFloat {
+        baseKeyboardHeight + (clipboardDraft == nil ? 0 : clipboardDraftBarHeight + 5)
+    }
+
+    private var clipboardDraftBarHeight: CGFloat {
+        if let clipboardDraft, case .item = clipboardDraft.target { return 54 }
+        return 34
+    }
+
+    private var baseKeyboardHeight: CGFloat {
         switch layoutMode {
         case .compact:
             traitCollection.userInterfaceIdiom == .phone ? 237 : 260
@@ -606,7 +580,8 @@ final class KeyboardViewController: UIInputViewController {
         Self.diagnosticControllers.add(self)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
-        recordDiagnostic("view.loaded", details: "version=\(version) build=\(build) diagnosticFormat=9")
+        sharesDiagnosticsWithApp = hasFullAccess
+        recordDiagnostic("view.loaded", details: "version=\(version) build=\(build) diagnosticFormat=11")
         hasDictationKey = false
         layoutMode = initialLayoutMode()
         recordDiagnostic("view.initialization", details: "stage=interface.begin")
@@ -624,10 +599,11 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     override func viewWillAppear(_ animated: Bool) {
+        sharesDiagnosticsWithApp = hasFullAccess
+        recordDiagnostic("view.willAppear")
         super.viewWillAppear(animated)
         refreshDiagnosticButtonVisibility()
         keepsKeyboardResources = true
-        recordDiagnostic("view.willAppear")
         restoreKeyboardResourcesIfNeeded()
     }
 
@@ -638,11 +614,15 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     override func viewDidAppear(_ animated: Bool) {
+        let start = DispatchTime.now()
+        recordDiagnostic("view.didAppearEntered")
         super.viewDidAppear(animated)
         isKeyboardVisible = true
         updateInputModeSwitchKeyIfNeeded()
-        refreshClipboardCandidate()
-        recordDiagnostic("view.appeared")
+        clipboardCapture.retryOnNextCheck()
+        clipboardCaptureChangeCount = nil
+        captureClipboardHistory(logAppearance: true)
+        recordDiagnostic("view.appeared", details: "elapsedMs=\(elapsedMilliseconds(since: start))")
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -656,10 +636,14 @@ final class KeyboardViewController: UIInputViewController {
         guard !hasBuiltKeyboard else { return }
         let before = Self.physicalFootprintBytes()
         updateLayoutModeIfNeeded()
+        let keyboardStart = DispatchTime.now()
+        recordDiagnostic("view.initialization", details: "stage=keyboard.begin")
         rebuildKeyboard()
-        recordDiagnostic("view.initialization", details: "stage=keyboard.ready")
+        recordDiagnostic("view.initialization", details: "stage=keyboard.ready elapsedMs=\(elapsedMilliseconds(since: keyboardStart))")
+        let compositionStart = DispatchTime.now()
+        recordDiagnostic("view.initialization", details: "stage=composition.begin")
         refreshComposition()
-        recordDiagnostic("view.initialization", details: "stage=composition.ready")
+        recordDiagnostic("view.initialization", details: "stage=composition.ready elapsedMs=\(elapsedMilliseconds(since: compositionStart))")
         updateAppearance()
         let after = Self.physicalFootprintBytes()
         recordMemoryTransition("memory.resourcesRestored", before: before, after: after)
@@ -715,7 +699,12 @@ final class KeyboardViewController: UIInputViewController {
         diagnosticPreferenceTask?.cancel()
         closeDiagnostics()
         closeEmojiPanel(restoreAccessibilityFocus: false)
+        closeClipboardPanel(restoreFocus: false)
         isKeyboardVisible = false
+        clipboardCaptureTask?.cancel()
+        clipboardCaptureTask = nil
+        clipboardCaptureTimer?.invalidate()
+        clipboardCaptureTimer = nil
         clipboardPasteRequest = nil
         clipboardPreviewTask?.cancel()
         clipboardPreviewTask = nil
@@ -732,6 +721,7 @@ final class KeyboardViewController: UIInputViewController {
         super.didReceiveMemoryWarning()
         recordDiagnostic("memory.warning")
         closeEmojiPanel()
+        closeClipboardPanel()
         let hadSwipe = pendingSwipeContext != nil
         cancelSwipeInput()
         englishSwipeWordCache.removeAll(keepingCapacity: false)
@@ -754,6 +744,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        closeClipboardIfHostChanged()
         updateAppearance()
         updateReturnKeyTitle()
         if let context = pendingSwipeContext, !matchesSwipeContext(context) {
@@ -792,6 +783,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func selectionDidChange(_ textInput: UITextInput?) {
         super.selectionDidChange(textInput)
+        closeClipboardIfHostChanged()
         if swipeContext != nil || pendingSwipeContext.map({ !matchesSwipeContext($0) }) == true {
             resetCompositionState()
             refreshComposition()
@@ -823,10 +815,10 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func matchesSwipeContext(_ context: SwipeContext) -> Bool {
-        context.documentID == textDocumentProxy.documentIdentifier
-            && context.before == textDocumentProxy.documentContextBeforeInput
-            && context.after == textDocumentProxy.documentContextAfterInput
-            && context.selectedText == textDocumentProxy.selectedText
+        context.documentID == typingDocument.documentIdentifier
+            && context.before == typingDocument.documentContextBeforeInput
+            && context.after == typingDocument.documentContextAfterInput
+            && context.selectedText == typingDocument.selectedText
     }
 
     private func cancelSwipeInput() {
@@ -865,10 +857,10 @@ final class KeyboardViewController: UIInputViewController {
             isAwaitingSecondSpace = false
             hideKeyPreview()
             swipeContext = SwipeContext(
-                documentID: textDocumentProxy.documentIdentifier,
-                before: textDocumentProxy.documentContextBeforeInput,
-                after: textDocumentProxy.documentContextAfterInput,
-                selectedText: textDocumentProxy.selectedText,
+                documentID: typingDocument.documentIdentifier,
+                before: typingDocument.documentContextBeforeInput,
+                after: typingDocument.documentContextAfterInput,
+                selectedText: typingDocument.selectedText,
                 shift: shiftState,
                 keyboardSize: keyboardStackView.bounds.size
             )
@@ -1132,7 +1124,7 @@ final class KeyboardViewController: UIInputViewController {
             snapshot = nil
         }
         resetCompositionState()
-        textDocumentProxy.insertText((needsSpace ? " " : "") + text)
+        typingDocument.insertText((needsSpace ? " " : "") + text)
         // Automatic output is not a new explicit selection and must not reinforce learning.
         if context.shift == .uppercased {
             shiftState = .lowercased
@@ -1148,14 +1140,14 @@ final class KeyboardViewController: UIInputViewController {
 
     private func rememberRawSwipe(_ letters: String, insertedText: String) {
         guard !letters.isEmpty,
-              let before = textDocumentProxy.documentContextBeforeInput,
-              before.hasSuffix(insertedText), textDocumentProxy.selectedText?.isEmpty ?? true else { return }
+              let before = typingDocument.documentContextBeforeInput,
+              before.hasSuffix(insertedText), typingDocument.selectedText?.isEmpty ?? true else { return }
         pendingRawSwipe = PendingRawSwipe(
             letters: letters, insertedText: insertedText,
             context: SwipeContext(
-                documentID: textDocumentProxy.documentIdentifier,
-                before: before, after: textDocumentProxy.documentContextAfterInput,
-                selectedText: textDocumentProxy.selectedText, shift: shiftState,
+                documentID: typingDocument.documentIdentifier,
+                before: before, after: typingDocument.documentContextAfterInput,
+                selectedText: typingDocument.selectedText, shift: shiftState,
                 keyboardSize: keyboardStackView.bounds.size
             )
         )
@@ -1165,16 +1157,16 @@ final class KeyboardViewController: UIInputViewController {
     private func commitRawSwipeIfRequested() -> Bool {
         guard shiftState != .lowercased, let pending = pendingRawSwipe else { return false }
         guard matchesSwipeContext(pending.context),
-              let before = textDocumentProxy.documentContextBeforeInput,
+              let before = typingDocument.documentContextBeforeInput,
               before.hasSuffix(pending.insertedText),
-              textDocumentProxy.selectedText?.isEmpty ?? true else {
+              typingDocument.selectedText?.isEmpty ?? true else {
             resetCompositionState()
             refreshComposition()
             return true
         }
         resetCompositionState()
-        for _ in pending.insertedText { textDocumentProxy.deleteBackward() }
-        textDocumentProxy.insertText(pending.letters)
+        for _ in pending.insertedText { typingDocument.deleteBackward() }
+        typingDocument.insertText(pending.letters)
         // Raw crossing letters are a one-time request, not a new English dictionary entry.
         if shiftState == .uppercased {
             shiftState = .lowercased
@@ -1187,12 +1179,12 @@ final class KeyboardViewController: UIInputViewController {
     @discardableResult
     private func showSwipeReplacements(for text: String, snapshot: CompositionCandidates) -> Bool {
         guard !snapshot.actions.isEmpty,
-              let before = textDocumentProxy.documentContextBeforeInput, before.hasSuffix(text),
-              textDocumentProxy.selectedText?.isEmpty ?? true else { return false }
+              let before = typingDocument.documentContextBeforeInput, before.hasSuffix(text),
+              typingDocument.selectedText?.isEmpty ?? true else { return false }
         let context = SwipeContext(
-            documentID: textDocumentProxy.documentIdentifier,
-            before: before, after: textDocumentProxy.documentContextAfterInput,
-            selectedText: textDocumentProxy.selectedText, shift: shiftState,
+            documentID: typingDocument.documentIdentifier,
+            before: before, after: typingDocument.documentContextAfterInput,
+            selectedText: typingDocument.selectedText, shift: shiftState,
             keyboardSize: keyboardStackView.bounds.size
         )
         pendingSwipeReplacement = PendingSwipeReplacement(insertedText: text, context: context, snapshot: snapshot)
@@ -1208,8 +1200,8 @@ final class KeyboardViewController: UIInputViewController {
     private func selectSwipeReplacement(_ text: String) {
         guard let pending = pendingSwipeReplacement,
               matchesSwipeContext(pending.context),
-              textDocumentProxy.selectedText?.isEmpty ?? true,
-              textDocumentProxy.documentContextBeforeInput?.hasSuffix(pending.insertedText) == true,
+              typingDocument.selectedText?.isEmpty ?? true,
+              typingDocument.documentContextBeforeInput?.hasSuffix(pending.insertedText) == true,
               let action = pending.snapshot.actions.first(where: { $0.text == text }) else {
             resetCompositionState()
             refreshComposition()
@@ -1220,7 +1212,7 @@ final class KeyboardViewController: UIInputViewController {
         if case .translation(_, let count) = action {
             prefix = String(pending.snapshot.precedingChinese.suffix(count))
             guard prefix.count == count,
-                  textDocumentProxy.documentContextBeforeInput?.hasSuffix(prefix + pending.insertedText) == true else {
+                  typingDocument.documentContextBeforeInput?.hasSuffix(prefix + pending.insertedText) == true else {
                 resetCompositionState()
                 refreshComposition()
                 return
@@ -1230,11 +1222,11 @@ final class KeyboardViewController: UIInputViewController {
         guard text != pending.insertedText || !prefix.isEmpty else { return }
         let raw = pendingRawSwipe
         resetCompositionState()
-        for _ in prefix + pending.insertedText { textDocumentProxy.deleteBackward() }
-        textDocumentProxy.insertText(text)
+        for _ in prefix + pending.insertedText { typingDocument.deleteBackward() }
+        typingDocument.insertText(text)
         switch action {
         case .cangjie(_, let code):
-            SmartCandidateRanker.shared.record(code: code, candidate: text)
+            if clipboardDraft == nil { SmartCandidateRanker.shared.record(code: code, candidate: text) }
         case .translation, .raw:
             // A translation can consume the preceding Chinese prefix. Its old snapshot
             // cannot safely be reused for further replacements.
@@ -1297,7 +1289,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func showDiagnostics() {
-        guard isKeyboardVisible, diagnosticButton?.isHidden == false, diagnosticOverlay == nil else { return }
+        guard isKeyboardVisible, diagnosticButton?.isHidden == false, diagnosticOverlay == nil,
+              clipboardPanel == nil else { return }
         cancelSwipeInput()
         stopDeleteRepeat()
         hideKeyPreview()
@@ -1453,7 +1446,11 @@ final class KeyboardViewController: UIInputViewController {
         buttonWidth.isActive = true
         diagnosticButton = button
 
-        let candidateHeader = UIStackView(arrangedSubviews: [candidateScrollView, button])
+        let historyButton = makeClipboardHistoryButton()
+        historyButton.isHidden = true
+        rootStack.clipboardHistoryButton = historyButton
+
+        let candidateHeader = UIStackView(arrangedSubviews: [historyButton, candidateScrollView, button])
         candidateHeader.spacing = 2
         candidateArea.addArrangedSubview(candidateHeader)
         candidateArea.addArrangedSubview(compositionLabel)
@@ -2342,7 +2339,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func showEmojiPanel() {
-        guard isKeyboardVisible, emojiPanel == nil, diagnosticOverlay == nil,
+        guard isKeyboardVisible, emojiPanel == nil, diagnosticOverlay == nil, clipboardPanel == nil,
               let panel = EmojiPanelView(
                 onSelect: { [weak self] emoji in self?.enterSymbol(emoji) },
                 onClose: { [weak self] in self?.closeEmojiPanel() }
@@ -2819,7 +2816,7 @@ final class KeyboardViewController: UIInputViewController {
             dismissAssociation(clearContext: false)
         }
         let text = shiftState == .lowercased ? key : key.uppercased()
-        textDocumentProxy.insertText(text)
+        typingDocument.insertText(text)
         buffer.append(text)
         refreshComposition()
 
@@ -2836,7 +2833,7 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         resetCompositionState()
-        textDocumentProxy.insertText(symbol)
+        typingDocument.insertText(symbol)
         refreshComposition()
     }
 
@@ -2854,7 +2851,7 @@ final class KeyboardViewController: UIInputViewController {
 
         let useFullWidth = forceFullWidth
             ?? PunctuationStrategy.usesFullWidth(
-                before: textDocumentProxy.documentContextBeforeInput
+                before: typingDocument.documentContextBeforeInput
             )
             ?? false
         let defaultCandidate = PunctuationStrategy.defaultCandidate(
@@ -2863,13 +2860,20 @@ final class KeyboardViewController: UIInputViewController {
         )
 
         resetCompositionState()
+        typingDocument.insertText(defaultCandidate)
+        showPunctuationCandidates(punctuation, insertedText: defaultCandidate)
+    }
+
+    private func showPunctuationCandidates(
+        _ punctuation: PunctuationDefinition,
+        insertedText: String
+    ) {
         currentCandidates = PunctuationStrategy.orderedCandidates(
             for: punctuation,
-            defaultCandidate: defaultCandidate
+            defaultCandidate: insertedText
         )
-        textDocumentProxy.insertText(defaultCandidate)
         pendingPunctuationSelection = PendingPunctuationSelection(
-            insertedText: defaultCandidate,
+            insertedText: insertedText,
             definition: punctuation
         )
         rebuildCandidateButtons()
@@ -2892,13 +2896,13 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         if !buffer.isEmpty,
-           textDocumentProxy.documentContextBeforeInput?.hasSuffix(buffer) == true
+           typingDocument.documentContextBeforeInput?.hasSuffix(buffer) == true
         {
             buffer.removeLast()
         } else {
             resetCompositionState()
         }
-        textDocumentProxy.deleteBackward()
+        typingDocument.deleteBackward()
         refreshComposition()
     }
 
@@ -2943,14 +2947,14 @@ final class KeyboardViewController: UIInputViewController {
            buffer.isEmpty,
            pendingPunctuationSelection == nil,
            isAwaitingSecondSpace,
-           textDocumentProxy.documentContextBeforeInput?.hasSuffix(" ") == true
+           typingDocument.documentContextBeforeInput?.hasSuffix(" ") == true
         {
             let useFullWidth = PunctuationStrategy.usesFullWidth(
-                before: textDocumentProxy.documentContextBeforeInput
+                before: typingDocument.documentContextBeforeInput
             ) ?? false
-            textDocumentProxy.deleteBackward()
+            typingDocument.deleteBackward()
             resetCompositionState()
-            textDocumentProxy.insertText(useFullWidth ? "。" : ".")
+            typingDocument.insertText(useFullWidth ? "。" : ".")
             refreshComposition()
             return
         }
@@ -2980,7 +2984,7 @@ final class KeyboardViewController: UIInputViewController {
                 commitAssociation(suggestion)
             } else {
                 resetCompositionState()
-                textDocumentProxy.insertText(" ")
+                typingDocument.insertText(" ")
                 isAwaitingSecondSpace = true
                 refreshComposition()
             }
@@ -2989,7 +2993,7 @@ final class KeyboardViewController: UIInputViewController {
 
         if learnedCandidate == buffer, !buffer.isEmpty {
             let typedCode = buffer
-            textDocumentProxy.insertText(" ")
+            typingDocument.insertText(" ")
             finishCommittedText(typedCode)
             isAwaitingSecondSpace = true
             return
@@ -3002,13 +3006,13 @@ final class KeyboardViewController: UIInputViewController {
 
         let typedCode = buffer
         if !typedCode.isEmpty {
-            textDocumentProxy.insertText(" ")
+            typingDocument.insertText(" ")
             finishCommittedText(typedCode)
             isAwaitingSecondSpace = true
             return
         }
         resetCompositionState()
-        textDocumentProxy.insertText(" ")
+        typingDocument.insertText(" ")
         isAwaitingSecondSpace = true
         refreshComposition()
     }
@@ -3037,7 +3041,7 @@ final class KeyboardViewController: UIInputViewController {
             let horizontalStep = Int(horizontalDistance / cursorMovementThreshold)
             let horizontalOffset = horizontalStep - cursorHorizontalGestureStep
             if horizontalOffset != 0 {
-                textDocumentProxy.adjustTextPosition(
+                typingDocument.adjustTextPosition(
                     byCharacterOffset: horizontalOffset
                 )
                 cursorHorizontalGestureStep = horizontalStep
@@ -3105,7 +3109,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private var currentCursorColumn: Int {
-        let beforeCursor = textDocumentProxy.documentContextBeforeInput ?? ""
+        let beforeCursor = typingDocument.documentContextBeforeInput ?? ""
         guard let newline = beforeCursor.lastIndex(of: "\n") else {
             return beforeCursor.count
         }
@@ -3127,14 +3131,14 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func moveCursorByEstimatedLine(_ direction: Int) -> Bool {
-        textDocumentProxy.adjustTextPosition(
+        typingDocument.adjustTextPosition(
             byCharacterOffset: direction * cursorEstimatedCharactersPerLine
         )
         return true
     }
 
     private func moveCursorToPreviousLogicalLine() -> Bool {
-        guard let beforeCursor = textDocumentProxy.documentContextBeforeInput,
+        guard let beforeCursor = typingDocument.documentContextBeforeInput,
               let newline = beforeCursor.lastIndex(of: "\n")
         else { return false }
 
@@ -3147,12 +3151,12 @@ final class KeyboardViewController: UIInputViewController {
         let previousLineLength = previousText[previousLineStart...].count
         let targetColumn = min(cursorPreferredColumn, previousLineLength)
         let offset = -(currentColumn + 1 + previousLineLength - targetColumn)
-        textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
+        typingDocument.adjustTextPosition(byCharacterOffset: offset)
         return true
     }
 
     private func moveCursorToNextLogicalLine() -> Bool {
-        guard let afterCursor = textDocumentProxy.documentContextAfterInput,
+        guard let afterCursor = typingDocument.documentContextAfterInput,
               let newline = afterCursor.firstIndex(of: "\n")
         else { return false }
 
@@ -3163,7 +3167,7 @@ final class KeyboardViewController: UIInputViewController {
         let nextLineLength = remainingText[..<nextLineEnd].count
         let targetColumn = min(cursorPreferredColumn, nextLineLength)
         let offset = currentLineRemainder + 1 + targetColumn
-        textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
+        typingDocument.adjustTextPosition(byCharacterOffset: offset)
         return true
     }
 
@@ -3178,14 +3182,18 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func commitReturn() {
+        if let clipboardDraft, case .category = clipboardDraft.target {
+            saveClipboardDraft()
+            return
+        }
         finalizeSwipeReplacement()
         resetCompositionState()
-        textDocumentProxy.insertText("\n")
+        typingDocument.insertText("\n")
         refreshComposition()
     }
 
     private func forgetLearnedCandidate(_ candidate: String) -> Bool {
-        guard shiftState != .lowercased,
+        guard clipboardDraft == nil, shiftState != .lowercased,
               pendingPunctuationSelection == nil,
               candidate == learnedCandidate,
               let index = currentCandidates.firstIndex(of: candidate),
@@ -3270,10 +3278,9 @@ final class KeyboardViewController: UIInputViewController {
 
         switch currentCandidateActions[index] {
         case .cangjie(let text, let code):
-            SmartCandidateRanker.shared.record(
-                code: code,
-                candidate: text
-            )
+            if clipboardDraft == nil {
+                SmartCandidateRanker.shared.record(code: code, candidate: text)
+            }
             _ = replaceTypedCode(with: text, showingAssociations: true)
         case .raw(let text):
             finishCommittedText(text)
@@ -3294,19 +3301,23 @@ final class KeyboardViewController: UIInputViewController {
               currentCandidates.contains(candidate)
         else { return }
 
-        defer {
-            resetCompositionState()
-            refreshComposition()
-        }
-        guard candidate != pendingPunctuationSelection.insertedText else { return }
-        guard textDocumentProxy.documentContextBeforeInput?.hasSuffix(
-            pendingPunctuationSelection.insertedText
-        ) == true else { return }
+        let insertedText = pendingPunctuationSelection.insertedText
+        if candidate != insertedText,
+           typingDocument.documentContextBeforeInput?.hasSuffix(insertedText) == true
+        {
+            for _ in insertedText {
+                typingDocument.deleteBackward()
+            }
+            typingDocument.insertText(candidate)
 
-        for _ in pendingPunctuationSelection.insertedText {
-            textDocumentProxy.deleteBackward()
+            if candidate == "`", let punctuation = PunctuationStrategy.definition(for: candidate) {
+                showPunctuationCandidates(punctuation, insertedText: candidate)
+                return
+            }
         }
-        textDocumentProxy.insertText(candidate)
+
+        resetCompositionState()
+        refreshComposition()
     }
 
     private func replaceTypedCode(
@@ -3314,13 +3325,13 @@ final class KeyboardViewController: UIInputViewController {
         showingAssociations: Bool = false
     ) -> Bool {
         guard !buffer.isEmpty,
-              textDocumentProxy.documentContextBeforeInput?.hasSuffix(buffer) == true
+              typingDocument.documentContextBeforeInput?.hasSuffix(buffer) == true
         else { return false }
 
         for _ in buffer {
-            textDocumentProxy.deleteBackward()
+            typingDocument.deleteBackward()
         }
-        textDocumentProxy.insertText(replacement)
+        typingDocument.insertText(replacement)
         if showingAssociations {
             finishCommittedText(replacement)
         } else {
@@ -3570,7 +3581,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func chineseTextBeforeComposition() -> String {
         guard !buffer.isEmpty,
-              let text = textDocumentProxy.documentContextBeforeInput,
+              let text = typingDocument.documentContextBeforeInput,
               text.hasSuffix(buffer)
         else { return "" }
 
@@ -3597,24 +3608,24 @@ final class KeyboardViewController: UIInputViewController {
         let prefix = String(chineseTextBeforeComposition().suffix(prefixCharacterCount))
         let expectedSuffix = prefix + buffer
         guard !buffer.isEmpty,
-              textDocumentProxy.documentContextBeforeInput?.hasSuffix(expectedSuffix) == true
+              typingDocument.documentContextBeforeInput?.hasSuffix(expectedSuffix) == true
         else { return }
 
         for _ in expectedSuffix {
-            textDocumentProxy.deleteBackward()
+            typingDocument.deleteBackward()
         }
-        textDocumentProxy.insertText(text)
+        typingDocument.insertText(text)
         finishCommittedText(text, forcedLanguage: .english)
     }
 
     private func commitAssociation(
         _ suggestion: KeyboardAssociationDictionary.Suggestion
     ) {
-        associationDictionary.recordSelection(suggestion)
+        if clipboardDraft == nil { associationDictionary.recordSelection(suggestion) }
         let insertedText = suggestion.language == .english
             ? suggestion.text + " "
             : suggestion.text
-        textDocumentProxy.insertText(insertedText)
+        typingDocument.insertText(insertedText)
         learnCommittedText(suggestion.text)
 
         let context = suggestion.language == .chinese
@@ -3719,6 +3730,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func learnCommittedText(_ text: String) {
+        guard clipboardDraft == nil else { return }
         guard !text.isEmpty, text.allSatisfy({
             PunctuationStrategy.isChinese(String($0))
         }) else {
@@ -3744,7 +3756,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private var canShowClipboardCandidate: Bool {
-        guard isKeyboardVisible, keepsKeyboardResources, currentCandidates.isEmpty,
+        guard isKeyboardVisible, keepsKeyboardResources, clipboardDraft == nil, currentCandidates.isEmpty,
               buffer.isEmpty, pendingPunctuationSelection == nil, !isSelectingAssociation,
               !swipeIsDecoding, pendingSwipeContext == nil else { return false }
         return hasFullAccess
@@ -3752,14 +3764,151 @@ final class KeyboardViewController: UIInputViewController {
 
     @objc private nonisolated func clipboardDidChange() {
         Task { @MainActor [weak self] in
-            self?.refreshClipboardCandidate()
+            guard let self else { return }
+            self.captureClipboardHistory()
+            self.refreshClipboardCandidate()
+        }
+    }
+
+    private func captureClipboardHistory(logAppearance: Bool = false) {
+        guard isKeyboardVisible, hasFullAccess, !clipboardImageCopyInProgress,
+              clipboardCaptureTask == nil else { return }
+
+        clipboardCaptureTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            let start = DispatchTime.now()
+            if logAppearance { self?.recordDiagnostic("clipboard.appearance.begin") }
+            guard let (documentID, changeCount) = self?.beginClipboardCapture() else {
+                self?.clipboardCaptureTask = nil
+                if logAppearance { self?.recordDiagnostic("clipboard.appearance.end", details: "result=skipped") }
+                return
+            }
+            let settings = await KeyboardClipboardStorage.perform {
+                guard let snapshot = try? ClipboardHistory.snapshot() else {
+                    return nil as (canCapture: Bool, autoSave: Bool)?
+                }
+                return (snapshot.canCapture(changeCount: changeCount), snapshot.automaticallySaves)
+            }
+            guard !Task.isCancelled else { return }
+            var status = settings == nil ? "historyUnavailable" : "completed"
+            defer {
+                if !Task.isCancelled {
+                    self?.finishClipboardCapture(documentID: documentID, changeCount: changeCount,
+                                                 appearanceStart: logAppearance ? start : nil, status: status)
+                }
+            }
+            guard let result = self?.prepareClipboardCapture(settings: settings, documentID: documentID,
+                                                             changeCount: changeCount) else { return }
+            if let capture = result.capture {
+                let saved = await KeyboardClipboardStorage.perform {
+                    do {
+                        try capture.save()
+                        return true
+                    } catch {
+                        return false
+                    }
+                }
+                guard !Task.isCancelled, let self else { return }
+                if !saved {
+                    status = "saveFailed"
+                    self.clipboardCapture.retryOnNextCheck()
+                    self.clipboardCaptureChangeCount = nil
+                }
+                guard self.matchesClipboardCapture(documentID: documentID, changeCount: changeCount) else { return }
+            }
+            self?.applyClipboardCapturePreview(result.preview)
+        }
+    }
+
+    private func beginClipboardCapture() -> (UUID, Int)? {
+        guard isKeyboardVisible, hasFullAccess, !clipboardImageCopyInProgress else { return nil }
+        let changeCount = UIPasteboard.general.changeCount
+        guard clipboardCaptureChangeCount != changeCount else { return nil }
+        clipboardCaptureChangeCount = changeCount
+        return (textDocumentProxy.documentIdentifier, changeCount)
+    }
+
+    private func prepareClipboardCapture(
+        settings: (canCapture: Bool, autoSave: Bool)?, documentID: UUID, changeCount: Int
+    ) -> (capture: ClipboardHistoryCapture.PendingCapture?, preview: ClipboardHistoryCapture.Preview?)? {
+        guard isKeyboardVisible, hasFullAccess else { return nil }
+        guard let settings else {
+            clipboardCaptureChangeCount = nil
+            return nil
+        }
+        updateClipboardCaptureTimer(automaticallySaves: settings.autoSave)
+        guard matchesClipboardCapture(documentID: documentID, changeCount: changeCount) else { return nil }
+        guard settings.canCapture else { return nil }
+        return clipboardCapture.prepare(changeCount: changeCount) {
+            self.matchesClipboardCapture(documentID: documentID, changeCount: changeCount)
+        }
+    }
+
+    private func finishClipboardCapture(
+        documentID: UUID, changeCount: Int, appearanceStart: DispatchTime?, status: String
+    ) {
+        clipboardCaptureTask = nil
+        guard isKeyboardVisible, hasFullAccess else { return }
+        let matches = matchesClipboardCapture(documentID: documentID, changeCount: changeCount)
+        if let appearanceStart {
+            let result = matches ? status : "contextChanged"
+            recordDiagnostic("clipboard.appearance.end",
+                             details: "elapsedMs=\(elapsedMilliseconds(since: appearanceStart)) result=\(result)")
+        }
+        if !matches {
+            clipboardCaptureChangeCount = nil
+            captureClipboardHistory()
+        } else if clipboardPanel != nil {
+            NotificationCenter.default.post(name: .clipboardHistoryDidCapture, object: nil)
+        }
+        refreshClipboardCandidate()
+    }
+
+    private func matchesClipboardCapture(documentID: UUID, changeCount: Int) -> Bool {
+        isKeyboardVisible && hasFullAccess && !clipboardImageCopyInProgress
+            && textDocumentProxy.documentIdentifier == documentID
+            && UIPasteboard.general.changeCount == changeCount
+    }
+
+    private func updateClipboardCaptureTimer(automaticallySaves: Bool) {
+        guard automaticallySaves else {
+            clipboardCaptureTimer?.invalidate()
+            clipboardCaptureTimer = nil
+            return
+        }
+        guard clipboardCaptureTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.75, repeats: true) { [weak self] timer in
+            guard self != nil else {
+                timer.invalidate()
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.captureClipboardHistory()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        clipboardCaptureTimer = timer
+    }
+
+    private func applyClipboardCapturePreview(_ preview: ClipboardHistoryCapture.Preview?) {
+        if let preview {
+            attemptedClipboardChangeCount = preview.changeCount
+            if let text = preview.text, !text.isEmpty {
+                clipboardPreview = ClipboardPreview(changeCount: preview.changeCount, text: text)
+            }
+        }
+        if preview?.text?.isEmpty == false, canShowClipboardCandidate {
+            rebuildCandidateButtons()
         }
     }
 
     private func refreshClipboardCandidate() {
+        let noticeWasCleared = clearInvalidClipboardImageNotice()
         let hadPreview = clipboardPreview != nil
-        let shouldShow = updateClipboardPreview()
-        if shouldShow != (clipboardCandidateControl?.superview != nil)
+        let shouldShowPaste = updateClipboardPreview()
+        let shouldShowRow = canShowClipboardCandidate
+        if noticeWasCleared || shouldShowRow != (clipboardHistoryButton?.isHidden == false)
+            || shouldShowPaste != (clipboardCandidateControl?.superview != nil)
             || (hadPreview && clipboardPreview == nil) {
             rebuildCandidateButtons()
         }
@@ -3774,20 +3923,23 @@ final class KeyboardViewController: UIInputViewController {
             clipboardPreview = nil
             return false
         }
-        guard attemptedClipboardChangeCount != changeCount, clipboardPreviewTask == nil else { return true }
+        guard attemptedClipboardChangeCount != changeCount, clipboardPreviewTask == nil,
+              clipboardCaptureTask == nil else { return true }
 
         // Reading the data can trigger an iOS permission alert. Do it outside the candidate rebuild.
+        let documentID = textDocumentProxy.documentIdentifier
         clipboardPreviewTask = Task { @MainActor [weak self] in
             guard !Task.isCancelled, let self else { return }
             self.clipboardPreviewTask = nil
-            guard self.canShowClipboardCandidate else { return }
-            guard clipboard.changeCount == changeCount else {
+            guard self.canShowClipboardCandidate, self.attemptedClipboardChangeCount != changeCount else { return }
+            guard clipboard.changeCount == changeCount, self.textDocumentProxy.documentIdentifier == documentID else {
                 self.refreshClipboardCandidate()
                 return
             }
             self.attemptedClipboardChangeCount = changeCount
             let text = clipboard.hasURLs ? clipboard.url?.absoluteString : clipboard.string
             guard let text, !text.isEmpty, self.canShowClipboardCandidate,
+                  self.textDocumentProxy.documentIdentifier == documentID,
                   clipboard.changeCount == changeCount else { return }
             self.clipboardPreview = ClipboardPreview(changeCount: changeCount, text: text)
             self.rebuildCandidateButtons()
@@ -3801,13 +3953,12 @@ final class KeyboardViewController: UIInputViewController {
             var configuration = UIButton.Configuration.plain()
             configuration.title = preview.title
             configuration.titleLineBreakMode = .byTruncatingTail
-            configuration.image = UIImage(systemName: "clipboard")
-            configuration.imagePadding = 6
             let button = UIButton(configuration: configuration, primaryAction: UIAction { [weak self] _ in
                 guard let self, self.canShowClipboardCandidate,
                       let preview = self.clipboardPreview else { return }
+                let clipboard = UIPasteboard.general
                 guard preview.changeCount == changeCount,
-                      UIPasteboard.general.changeCount == changeCount else {
+                      clipboard.changeCount == changeCount else {
                     self.refreshClipboardCandidate()
                     return
                 }
@@ -3818,10 +3969,291 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         let configuration = UIPasteControl.Configuration()
-        configuration.displayMode = .iconAndLabel
+        configuration.displayMode = .labelOnly
         let control = UIPasteControl(configuration: configuration)
         control.target = self
         return control
+    }
+
+    private func makeClipboardHistoryButton() -> ClipboardHistoryButton {
+        var configuration = UIButton.Configuration.plain()
+        configuration.image = UIImage(systemName: "clipboard")
+        configuration.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8)
+        let button = ClipboardHistoryButton(configuration: configuration, primaryAction: UIAction { [weak self] _ in
+            self?.showClipboardPanel()
+        })
+        button.accessibilityLabel = "開啟剪貼簿紀錄"
+        let width = button.widthAnchor.constraint(equalToConstant: 44)
+        width.priority = .defaultHigh
+        width.isActive = true
+        return button
+    }
+
+    private func showClipboardPanel() {
+        let start = DispatchTime.now()
+        recordDiagnostic("clipboard.button.activated")
+        guard canShowClipboardCandidate, clipboardPanel == nil,
+              emojiPanel == nil, diagnosticOverlay == nil else {
+            recordDiagnostic("clipboard.panel.openSkipped",
+                             details: "eligible=\(canShowClipboardCandidate) panelOpen=\(clipboardPanel != nil) emojiOpen=\(emojiPanel != nil) diagnosticsOpen=\(diagnosticOverlay != nil)")
+            return
+        }
+        let documentID = textDocumentProxy.documentIdentifier
+        let panel = UIHostingController(rootView: ClipboardHistoryPanel(
+            onSelect: { [weak self] clip in
+                guard let self, self.isKeyboardVisible, self.hasFullAccess,
+                      let panel = self.clipboardPanel else { throw ClipboardHistory.StoreError.unavailable }
+                if clip.kind == .image {
+                    try await self.copyClipboardImage(clip)
+                    if self.clipboardPanel === panel {
+                        self.closeClipboardPanel()
+                        self.showClipboardImageNotice()
+                    }
+                } else if let text = clip.text {
+                    guard self.textDocumentProxy.documentIdentifier == documentID
+                    else { throw ClipboardHistory.StoreError.unavailable }
+                    self.closeClipboardPanel()
+                    self.insertClipboardText(text)
+                }
+            },
+            onEditCategory: { [weak self] id, name in self?.editClipboard(.category(id), text: name) },
+            onEditItem: { [weak self] item, categoryID in
+                self?.editClipboard(.item(item, categoryID: categoryID), text: item?.text ?? "")
+            },
+            canImportImage: { [weak self] in
+                guard let self else { return false }
+                return self.isKeyboardVisible && self.hasFullAccess && self.clipboardPanel != nil
+                    && self.textDocumentProxy.documentIdentifier == documentID
+            },
+            onHistoryChanged: { [weak self] in self?.requestClipboardSync(afterLocalChange: true) },
+            onClose: { [weak self] in self?.closeClipboardPanel(initiatedByButton: true) },
+            onRead: { [weak self] elapsedMs, succeeded in
+                self?.recordDiagnostic("clipboard.panel.read",
+                                       details: "elapsedMs=\(elapsedMs) succeeded=\(succeeded)")
+            }
+        ))
+        clipboardPasteRequest = nil
+        stopDeleteRepeat()
+        hideKeyPreview()
+        setCursorTrackpadAppearance(active: false)
+        panel.safeAreaRegions = .container
+        addChild(panel)
+        let panelView = panel.view!
+        panelView.translatesAutoresizingMaskIntoConstraints = false
+        panelView.accessibilityViewIsModal = true
+        rootStack.isHidden = true
+        view.addSubview(panelView)
+        NSLayoutConstraint.activate([
+            panelView.topAnchor.constraint(equalTo: view.topAnchor),
+            panelView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            panelView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            panelView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+        panel.didMove(toParent: self)
+        clipboardPanel = panel
+        UIAccessibility.post(notification: .screenChanged, argument: panelView)
+        recordDiagnostic("clipboard.panel.opened", details: "elapsedMs=\(elapsedMilliseconds(since: start))")
+        startClipboardCloudRefresh()
+    }
+
+    private func startClipboardCloudRefresh() {
+        clipboardCloudRefreshTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            let enabled = await KeyboardClipboardStorage.perform {
+                (try? ClipboardHistory.cloudSettings().enabled) == true
+            }
+            guard enabled, !Task.isCancelled else { return }
+            while !Task.isCancelled {
+                guard self?.isKeyboardVisible == true, self?.clipboardPanel != nil else { return }
+                self?.requestClipboardSync()
+                do { try await Task.sleep(for: .seconds(5)) }
+                catch { return }
+            }
+        }
+    }
+
+    private func requestClipboardSync(afterLocalChange: Bool = false) {
+        guard hasFullAccess else { return }
+        guard clipboardCloudSyncTask == nil else {
+            if afterLocalChange { clipboardCloudSyncNeedsFollowUp = true }
+            return
+        }
+        clipboardCloudSyncTask = Task { @MainActor [weak self] in
+            defer { self?.finishClipboardSync() }
+            let enabled = await KeyboardClipboardStorage.perform {
+                (try? ClipboardHistory.cloudSettings().enabled) == true
+            }
+            guard enabled, !Task.isCancelled, self?.hasFullAccess == true else { return }
+            do {
+                try await ClipboardCloudSession().synchronize()
+                guard !Task.isCancelled, let self, self.isKeyboardVisible, self.hasFullAccess else { return }
+                if self.clipboardPanel != nil {
+                    NotificationCenter.default.post(name: .clipboardHistoryDidCapture, object: nil)
+                }
+            } catch {
+                // Keep the local clipboard usable if the keyboard cannot reach iCloud.
+            }
+        }
+    }
+
+    private func finishClipboardSync() {
+        clipboardCloudSyncTask = nil
+        guard clipboardCloudSyncNeedsFollowUp else { return }
+        clipboardCloudSyncNeedsFollowUp = false
+        requestClipboardSync()
+    }
+
+    private func closeClipboardPanel(restoreFocus: Bool = true, initiatedByButton: Bool = false) {
+        let start = DispatchTime.now()
+        if initiatedByButton { recordDiagnostic("clipboard.closeButton.activated") }
+        guard let clipboardPanel else { return }
+        clipboardCloudRefreshTask?.cancel()
+        clipboardCloudRefreshTask = nil
+        if clipboardDraft != nil { endClipboardEditing(returnToPanel: false) }
+        clipboardPanel.willMove(toParent: nil)
+        clipboardPanel.view.removeFromSuperview()
+        clipboardPanel.removeFromParent()
+        self.clipboardPanel = nil
+        rootStack.isHidden = false
+        if restoreFocus {
+            UIAccessibility.post(notification: .screenChanged, argument: clipboardHistoryButton?.isHidden == false ? clipboardHistoryButton : nil)
+            refreshClipboardCandidate()
+        }
+        recordDiagnostic("clipboard.panel.closed", details: "elapsedMs=\(elapsedMilliseconds(since: start))")
+    }
+
+    private func copyClipboardImage(_ clip: ClipboardHistory.Clip) async throws {
+        guard !clipboardImageCopyInProgress else { throw ClipboardHistory.StoreError.unavailable }
+        clipboardImageCopyInProgress = true
+        defer {
+            clipboardImageCopyInProgress = false
+            captureClipboardHistory()
+        }
+        try await ClipboardHistory.copyImage(clip, to: .general)
+    }
+
+    private func showClipboardImageNotice() {
+        clipboardImageNoticeChangeCount = UIPasteboard.general.changeCount
+        rebuildCandidateButtons()
+        UIAccessibility.post(notification: .announcement, argument: Self.clipboardImageNoticeText)
+    }
+
+    private func clearInvalidClipboardImageNotice() -> Bool {
+        guard let changeCount = clipboardImageNoticeChangeCount else { return false }
+        let clipboardWasReplaced = isKeyboardVisible && hasFullAccess
+            && UIPasteboard.general.changeCount != changeCount
+        guard !currentCandidates.isEmpty || clipboardWasReplaced else { return false }
+        clipboardImageNoticeChangeCount = nil
+        return true
+    }
+
+    private func editClipboard(_ target: ClipboardDraft.Target, text: String) {
+        guard let clipboardPanel, clipboardDraft == nil, isKeyboardVisible, hasFullAccess else { return }
+        resetCompositionState()
+        let draft = ClipboardDraft(target: target, hostDocumentID: textDocumentProxy.documentIdentifier, text: text)
+        let isItem: Bool
+        switch target {
+        case .category: isItem = false
+        case .item: isItem = true
+        }
+        let fieldName = isItem ? "文字" : "分類名稱"
+        let label = UILabel()
+        label.font = .systemFont(ofSize: 15)
+        label.numberOfLines = isItem ? 2 : 1
+        label.lineBreakMode = .byTruncatingHead
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.accessibilityLabel = fieldName
+        let save = makeClipboardDraftButton(symbol: "checkmark", label: "儲存") { [weak self] in
+            self?.saveClipboardDraft()
+        }
+        let cancel = makeClipboardDraftButton(symbol: "xmark", label: "取消") { [weak self] in
+            self?.endClipboardEditing(returnToPanel: true)
+        }
+        draft.onChange = { [weak draft, weak label, weak save] text in
+            label?.text = text.isEmpty ? "輸入\(fieldName)" : (isItem ? draft?.itemPreview : text)
+            label?.textColor = text.isEmpty ? .secondaryLabel : .label
+            label?.accessibilityValue = text
+            save?.isEnabled = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        draft.onChange?(text)
+
+        let bar = UIStackView(arrangedSubviews: [cancel, label, save])
+        bar.spacing = 6
+        rootStack.insertArrangedSubview(bar, at: 0)
+        clipboardDraft = draft
+        bar.heightAnchor.constraint(equalToConstant: clipboardDraftBarHeight).isActive = true
+        clipboardDraftBar = bar
+        clipboardDraftLabel = label
+        clipboardPanel.view.isHidden = true
+        rootStack.isHidden = false
+        keyboardHeightConstraint?.constant = keyboardHeight
+        refreshComposition()
+        UIAccessibility.post(notification: .screenChanged, argument: label)
+    }
+
+    private func makeClipboardDraftButton(symbol: String, label: String, action: @escaping () -> Void) -> UIButton {
+        var configuration = UIButton.Configuration.tinted()
+        configuration.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold))
+        configuration.contentInsets = .zero
+        let button = UIButton(configuration: configuration, primaryAction: UIAction { _ in action() })
+        button.accessibilityLabel = label
+        button.widthAnchor.constraint(equalToConstant: 38).isActive = true
+        return button
+    }
+
+    private func saveClipboardDraft() {
+        guard let draft = clipboardDraft, hasFullAccess,
+              draft.hostDocumentID == textDocumentProxy.documentIdentifier,
+              !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        do {
+            switch draft.target {
+            case .category(let id):
+                try ClipboardHistory.saveCategory(id: id, name: draft.text)
+            case .item(let item, let categoryID):
+                try ClipboardHistory.saveItem(.text(draft.text), replacing: item, in: categoryID)
+            }
+            endClipboardEditing(returnToPanel: true)
+            NotificationCenter.default.post(name: .clipboardHistoryDidCapture, object: nil)
+            requestClipboardSync(afterLocalChange: true)
+        } catch {
+            let message: String
+            switch error {
+            case ClipboardHistory.StoreError.duplicateCategoryName: message = "已有同名分類"
+            case ClipboardHistory.StoreError.duplicateClip: message = "這項內容已儲存"
+            case ClipboardHistory.StoreError.clipChanged: message = "項目或分類已變更，請返回清單再試"
+            default: message = "無法儲存變更"
+            }
+            clipboardDraftLabel?.text = message
+            clipboardDraftLabel?.textColor = .systemRed
+            UIAccessibility.post(notification: .announcement, argument: message)
+        }
+    }
+
+    private func closeClipboardIfHostChanged() {
+        if let draft = clipboardDraft, draft.hostDocumentID != textDocumentProxy.documentIdentifier {
+            closeClipboardPanel()
+        }
+    }
+
+    private func endClipboardEditing(returnToPanel: Bool) {
+        guard let bar = clipboardDraftBar else { return }
+        // End pending edits before restoring the host as the typing destination.
+        stopDeleteRepeat()
+        setCursorTrackpadAppearance(active: false)
+        hideKeyPreview()
+        resetCompositionState()
+        clipboardDraft = nil
+        rootStack.removeArrangedSubview(bar)
+        bar.removeFromSuperview()
+        clipboardDraftBar = nil
+        clipboardDraftLabel = nil
+        keyboardHeightConstraint?.constant = keyboardHeight
+        refreshComposition()
+        if returnToPanel, let clipboardPanel {
+            rootStack.isHidden = true
+            clipboardPanel.view.isHidden = false
+            UIAccessibility.post(notification: .screenChanged, argument: clipboardPanel.view)
+        }
     }
 
     private func insertClipboardText(_ text: String) {
@@ -3833,7 +4265,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func paste(itemProviders: [NSItemProvider]) {
         guard let control = clipboardCandidateControl as? UIPasteControl,
-              control.superview != nil, canShowClipboardCandidate,
+              control.superview != nil, clipboardPanel == nil, canShowClipboardCandidate,
               let provider = itemProviders.first(where: {
                   $0.canLoadObject(ofClass: NSURL.self) || $0.canLoadObject(ofClass: NSString.self)
               }) else { return }
@@ -3841,18 +4273,25 @@ final class KeyboardViewController: UIInputViewController {
         let request = UUID()
         clipboardPasteRequest = request
         let documentID = textDocumentProxy.documentIdentifier
+        let changeCount = UIPasteboard.general.changeCount
+        let kind: ClipboardHistory.Clip.Kind = provider.canLoadObject(ofClass: NSURL.self) ? .url : .text
         let finishPaste: @MainActor @Sendable (String?) -> Void = { [weak self] text in
             guard let self, self.clipboardPasteRequest == request else { return }
             self.clipboardPasteRequest = nil
             guard let text, !text.isEmpty, self.canShowClipboardCandidate,
                   self.textDocumentProxy.documentIdentifier == documentID else { return }
+            let clipboard = UIPasteboard.general
+            if clipboard.changeCount == changeCount, !clipboard.hasImages,
+               ClipboardHistory.shouldCapture(clipboard.types) {
+                _ = try? ClipboardHistory.capture(changeCount: changeCount, kind: kind, text: text)
+            }
             self.insertClipboardText(text)
         }
         let insert: @Sendable (String?) -> Void = { text in
             Task { @MainActor in finishPaste(text) }
         }
 
-        if provider.canLoadObject(ofClass: NSURL.self) {
+        if kind == .url {
             _ = provider.loadObject(ofClass: URL.self) { url, _ in insert(url?.absoluteString) }
         } else {
             _ = provider.loadObject(ofClass: String.self) { text, _ in insert(text) }
@@ -3861,7 +4300,13 @@ final class KeyboardViewController: UIInputViewController {
 
     private func rebuildCandidateButtons() {
         guard keepsKeyboardResources else { return }
+        _ = clearInvalidClipboardImageNotice()
         let canShowClipboard = canShowClipboardCandidate
+        let showsPaste = canShowClipboard && updateClipboardPreview()
+        let showsHistory = canShowClipboard
+        if clipboardHistoryButton?.isHidden == showsHistory {
+            clipboardHistoryButton?.isHidden = !showsHistory
+        }
         if !canShowClipboard { clipboardPasteRequest = nil }
         clipboardCandidateControl = nil
         candidateStackView.arrangedSubviews.forEach { arrangedView in
@@ -3870,11 +4315,25 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         guard !currentCandidates.isEmpty else {
-            if canShowClipboard, updateClipboardPreview() {
-                let control = makeClipboardCandidate()
-                clipboardCandidateControl = control
-                candidateStackView.addArrangedSubview(control)
-                control.widthAnchor.constraint(
+            if showsHistory && (showsPaste || clipboardImageNoticeChangeCount != nil) {
+                let row = UIStackView()
+                if showsPaste {
+                    let control = makeClipboardCandidate()
+                    clipboardCandidateControl = control
+                    control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                    row.addArrangedSubview(control)
+                } else if clipboardImageNoticeChangeCount != nil {
+                    let notice = UILabel()
+                    notice.text = Self.clipboardImageNoticeText
+                    notice.font = .systemFont(ofSize: 13)
+                    notice.textColor = .systemBlue
+                    notice.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                    notice.adjustsFontSizeToFitWidth = true
+                    notice.minimumScaleFactor = 0.8
+                    row.addArrangedSubview(notice)
+                }
+                candidateStackView.addArrangedSubview(row)
+                row.widthAnchor.constraint(
                     lessThanOrEqualTo: candidateScrollView.frameLayoutGuide.widthAnchor
                 ).isActive = true
                 candidateScrollView.setContentOffset(.zero, animated: false)

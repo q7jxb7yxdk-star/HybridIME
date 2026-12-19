@@ -9,7 +9,7 @@ struct PunctuationDefinition {
 
 enum PunctuationStrategy {
     private static let labeledHalfWidthPunctuation: Set<String> = [
-        "`", "~", "!", "%", "^", "&", "(", ")", "-", "+", "\\",
+        "~", "!", "%", "^", "&", "(", ")", "-", "+", "\\",
         "|", ";", ":", "'", "\"", "/", "?", "@", "#", "=",
     ]
 
@@ -103,7 +103,7 @@ enum PunctuationStrategy {
             return PunctuationDefinition(
                 halfWidth: "‘",
                 fullWidth: "‘",
-                candidates: ["‘", "'", "`"],
+                candidates: ["‘", "'", "`", "```"],
                 chineseDefault: "‘"
             )
         case "\"", "“":
@@ -140,7 +140,10 @@ enum PunctuationStrategy {
         case "=":
             candidates = ["=", "≤", "≥", "＝"]
             chineseDefault = "="
-        case "\"", "'", "#", "%", "&", "+", "-", "@", "^", "`", "|":
+        case "`":
+            candidates = ["`", String(fullWidth), "```"]
+            chineseDefault = "`"
+        case "\"", "'", "#", "%", "&", "+", "-", "@", "^", "|":
             candidates = [String(character), String(fullWidth)]
             chineseDefault = String(character)
         case ".":

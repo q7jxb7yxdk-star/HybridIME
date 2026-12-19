@@ -9,9 +9,14 @@ import SwiftUI
 
 @main
 struct HybridIMEiOSApp: App {
+    @State private var clipboardSync = ClipboardCloudSync()
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ContentView(clipboardSync: clipboardSync)
+        }
+        .backgroundTask(.appRefresh(ClipboardCloudSync.backgroundTaskID)) {
+            await clipboardSync.synchronize()
         }
     }
 }

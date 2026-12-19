@@ -1,7 +1,17 @@
+import CloudKit
 import SwiftUI
 import UIKit
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var clipboardCapture = ClipboardHistoryCapture()
+    let clipboardSync: ClipboardCloudSync
+    @State private var confirmsClipboardSync = false
+    @State private var automaticallySavesClipboard = false
+    @State private var showsClipboardStorageError = false
+    private let instructionBadgeSize: CGFloat = 32
+    private let instructionSpacing: CGFloat = 14
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -17,13 +27,14 @@ struct ContentView: View {
                         title: "從剪貼簿貼上",
                         detail: linkingToSettings(
                             """
-                            如要使用候選列的「貼上」功能，請前往「設定」→「一般」→「鍵盤」→「鍵盤」→「HybridIMEKeyboard」，開啟「允許完整取用」。剪貼簿有文字或網址時，鍵盤閒置的候選列才會顯示「貼上」。一般輸入及學習毋須開啟此權限。
+                            如要使用候選列的「貼上」功能，請前往「設定」→「一般」→「鍵盤」→「鍵盤」→「HybridIMEKeyboard」，開啟「允許完整取用」。剪貼簿有文字或網址時，鍵盤閒置的候選列會顯示預覽。點按預覽即可貼上，點按左方剪貼簿圖示可管理紀錄。一般輸入及學習毋須開啟此權限。
 
                             如想持續允許剪貼簿預覽，請在「中英鍵盤」的系統設定頁，將「從其他 App 貼上」設為「允許」。此設定可隨時更改。
                             """,
                             linkText: "允許完整取用"
                         )
                     )
+                    clipboardSettings
                     instruction(
                         number: 3,
                         title: "輸入倉頡碼",
@@ -59,6 +70,100 @@ struct ContentView: View {
             }
             .navigationTitle("HybridIME")
         }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            guard phase == .active else { return }
+            refreshClipboardSetting()
+            clipboardCapture.retryOnNextCheck()
+            captureClipboard()
+            if clipboardSync.enabled {
+                Task { await clipboardSync.synchronize() }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .CKAccountChanged)) { _ in
+            if clipboardSync.enabled {
+                Task { await clipboardSync.synchronize() }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
+            captureClipboard()
+        }
+        .alert("啟用剪貼簿 iCloud 同步？", isPresented: $confirmsClipboardSync) {
+            Button("取消", role: .cancel) {}
+            Button("啟用") {
+                Task { await clipboardSync.setEnabled(true) }
+            }
+        } message: {
+            Text("現有和之後自動儲存的文字、網址、圖片及分類，會上傳到你的 iCloud 私人資料庫，並同步到登入同一 Apple 帳戶的裝置。")
+        }
+        .alert("無法更新剪貼簿設定", isPresented: $showsClipboardStorageError) {
+            Button("好", role: .cancel) {}
+        }
+    }
+
+    private var clipboardSettings: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("自動儲存剪貼簿", isOn: Binding(
+                get: { automaticallySavesClipboard },
+                set: { enabled in
+                    do {
+                        try ClipboardHistory.setAutomaticallySaves(enabled)
+                        automaticallySavesClipboard = enabled
+                        clipboardCapture.retryOnNextCheck()
+                        if enabled { captureClipboard() }
+                    } catch {
+                        showsClipboardStorageError = true
+                    }
+                }
+            ))
+            Text("在本 App 開啟或 HybridIME 鍵盤顯示時，儲存可讀取的文字、網址和圖片。最近保留 10 筆，移入分類的項目會另外保留。開啟 iCloud 同步後，紀錄可在裝置之間同步。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
+            Toggle("剪貼簿 iCloud 同步", isOn: Binding(
+                get: { clipboardSync.enabled },
+                set: { enabled in
+                    if enabled {
+                        confirmsClipboardSync = true
+                    } else {
+                        Task { await clipboardSync.setEnabled(false) }
+                    }
+                }
+            ))
+            if clipboardSync.enabled {
+                Button {
+                    Task { await clipboardSync.synchronize() }
+                } label: {
+                    if clipboardSync.isSyncing {
+                        ProgressView("正在同步")
+                    } else {
+                        Label("立即同步", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+                .disabled(clipboardSync.isSyncing)
+                if let lastSync = clipboardSync.lastSync {
+                    Text("上次同步：\(lastSync.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let status = clipboardSync.status {
+                Text(status)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.leading, instructionBadgeSize + instructionSpacing)
+    }
+
+    private func refreshClipboardSetting() {
+        if let snapshot = try? ClipboardHistory.snapshot() {
+            automaticallySavesClipboard = snapshot.automaticallySaves
+        }
+    }
+
+    private func captureClipboard() {
+        guard automaticallySavesClipboard else { return }
+        clipboardCapture.check { scenePhase == .active }
     }
 
     private var header: some View {
@@ -83,10 +188,10 @@ struct ContentView: View {
     }
 
     private func instruction(number: Int, title: String, detail: AttributedString) -> some View {
-        HStack(alignment: .top, spacing: 14) {
+        HStack(alignment: .top, spacing: instructionSpacing) {
             Text("\(number)")
                 .font(.headline)
-                .frame(width: 32, height: 32)
+                .frame(width: instructionBadgeSize, height: instructionBadgeSize)
                 .foregroundStyle(.white)
                 .background(.tint, in: Circle())
 
@@ -102,5 +207,5 @@ struct ContentView: View {
 }
 
 #Preview {
-    ContentView()
+    ContentView(clipboardSync: ClipboardCloudSync())
 }

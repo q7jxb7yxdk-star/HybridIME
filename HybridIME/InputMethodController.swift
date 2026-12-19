@@ -117,10 +117,17 @@ final class InputMethodController: IMKInputController {
         )
         defer { traceObsidian("event.end", client: sender) }
 
+        let clipboard = MacClipboardWindowController.shared
+        defer { clipboard.track(controller: self, sender: sender) }
+
+        if event.type == .leftMouseDown {
+            clipboard.textClientDidClick(controller: self)
+        }
         if event.type == .keyDown {
             adoptPendingBrowserInput(from: sender)
             // Never adopt an older key after a subsequent edit or navigation.
             pendingBrowserInput = nil
+            if clipboard.handleKey(event, controller: self) { return true }
         }
 
         if event.type == .flagsChanged {
@@ -596,9 +603,22 @@ final class InputMethodController: IMKInputController {
         commitDefault(to: sender, showingAssociations: false)
     }
 
+    override func activateServer(_ sender: Any!) {
+        super.activateServer(sender)
+        MacClipboardWindowController.shared.track(controller: self, sender: sender)
+    }
+
     override func deactivateServer(_ sender: Any!) {
+        MacClipboardWindowController.shared.stopTracking(controller: self)
         resetState()
         super.deactivateServer(sender)
+    }
+
+    func insertClipboardHistoryText(_ text: String, into client: IMKTextInput) {
+        commitDefault(to: client, showingAssociations: false)
+        client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+        lastCommittedCharacter = text.last
+        setNextPunctuationContext(from: text)
     }
 
     override func composedString(_ sender: Any!) -> Any! {
@@ -1445,7 +1465,7 @@ final class InputMethodController: IMKInputController {
         )
     ) -> [String]? {
         let labeledHalfWidthPunctuation: Set<String> = [
-            "`", "~", "!", "%", "^", "&", "(", ")", "-", "+", "\\",
+            "~", "!", "%", "^", "&", "(", ")", "-", "+", "\\",
             "|", ";", ":", "'", "\"", "/", "?", "@", "#", "=",
         ]
         guard labeledHalfWidthPunctuation.contains(punctuation.halfWidth) else {
@@ -1601,7 +1621,10 @@ final class InputMethodController: IMKInputController {
         case "=":
             candidates = ["=", "≤", "≥", "＝"]
             chineseDefault = "="
-        case "\"", "'", "#", "%", "&", "+", "-", "@", "^", "`", "|":
+        case "`":
+            candidates = ["`", String(fullWidth), "```"]
+            chineseDefault = "`"
+        case "\"", "'", "#", "%", "&", "+", "-", "@", "^", "|":
             candidates = [String(character), String(fullWidth)]
             chineseDefault = String(character)
         case ".":

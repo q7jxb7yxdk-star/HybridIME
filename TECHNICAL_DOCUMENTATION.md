@@ -18,15 +18,15 @@ HybridIME 在一個 Xcode 專案中提供兩套平台配接器：
 - macOS `HybridIME`：經典的 InputMethodKit 應用程式，`IMKInputController` 接收事件並用 `IMKTextInput` 更新宿主應用程式。
 - iOS／iPadOS `HybridIMEKeyboard`：`UIInputViewController` 鍵盤延伸功能，以 `UITextDocumentProxy` 插入、刪除與移動游標；由 SwiftUI 宿主應用程式 `HybridIMEiOS` 嵌入。
 
-兩平台各有自己的控制器、詞典包裝層、聯想邏輯與學習儲存庫，沒有獨立的共享 Swift 模組。它們使用同一份生成後的 SQLite 詞彙資產，但原始碼有重複實作。
+兩平台各有自己的控制器、詞典包裝層、聯想邏輯與學習儲存庫，使用同一份生成後的 SQLite 詞彙資產。剪貼簿儲存與 CloudKit 同步的原始碼由各建置目標共用 `HybridIMEiOSShared/`。
 
-正常執行期完全離線：
+一般輸入與學習可離線運作：
 
 1. 以隨附的唯讀 SQLite 查詢倉頡、雙語與聯想資料。
 2. 由平台控制器管理組字狀態、候選及宿主文字替換。
 3. 把使用者選擇寫入建置目標容器的本機 SQLite 學習資料庫。
 
-沒有執行期後端、HTTP 提供者、登入、APNs、iCloud、Keychain 或遙測路徑。
+啟用剪貼簿同步後，程式會使用 Apple CloudKit 私人資料庫。輸入與學習沒有自有帳戶、後端或遙測服務。
 
 ## 2. 架構
 
@@ -80,6 +80,7 @@ flowchart LR
 | `HybridIME/HybridIMEApp.swift` | macOS `NSApplication` 入口、`IMKServer`、共用資源預載入 |
 | `HybridIME/InputMethodController.swift` | macOS 事件狀態機、候選、提交、標點與聯想 |
 | `HybridIME/CandidateWindowController.swift` | 不啟用的 macOS 候選面板與插入點定位 |
+| `HybridIME/MacClipboardWindowController.swift`、`MacClipboardPanelView.swift`、`MacClipboardHistory.swift` | macOS 剪貼簿面板、工具提示、貼上目標與系統剪貼簿存取 |
 | `HybridIME/CangjieDecoder.swift` | macOS SQLite 倉頡查詢與字形過濾器 |
 | `HybridIME/StaticLexicon.swift` | macOS 唯讀 SQLite 倉頡／雙語／聯想查詢 |
 | `HybridIME/BilingualDictionary.swift` | macOS 雙語詞彙查詢的領域包裝層 |
@@ -87,6 +88,9 @@ flowchart LR
 | `HybridIME/SmartCandidateRanker.swift` | macOS 依使用次數、最近時間與詞庫順序排列智慧候選 |
 | `HybridIME/UserLearningStore.swift` | macOS 可寫入的 SQLite 學習結構 |
 | `HybridIMEKeyboard/KeyboardViewController.swift` | iOS 鍵盤 UI、文字代理操作與組字狀態 |
+| `HybridIMEKeyboard/ClipboardHistoryPanel.swift`、`ClipboardCategoryDraft.swift` | 鍵盤剪貼簿面板、圖片匯入及本機文字草稿 |
+| `HybridIMEiOSShared/ClipboardHistory.swift`、`ClipboardCloudSession.swift`、`ClipboardCloudTransport.swift` | 共用持久化、同步合併及 CloudKit 傳輸 |
+| `HybridIMEiOSShared/KeyboardDiagnosticStore.swift` | iOS 鍵盤私有與 App Group 診斷紀錄 |
 | `HybridIMEKeyboard/SwipeInputGestureRecognizer.swift` | 單指字母滑動門檻、軌跡取樣、取消與點按共存 |
 | `HybridIMEKeyboard/SwipePathDecoder.swift` | 無 UIKit 相依的英文／倉頡幾何路徑比對 |
 | `HybridIMEKeyboard/OfflineLexicon.swift` | iOS 具有限制快取的唯讀 SQLite 倉頡／雙語／聯想查詢 |
@@ -236,7 +240,7 @@ iOS 控制器在緊湊版面只於 `needsInputModeSwitchKey` 為 `true` 時建�
 
 在沒有自訂地球鍵的 iPhone 緊湊版，底列使用 `123／ABC`、`,`、Space、`.`、Return 的左右約束，而非 stack view；`123／ABC`、`,`、`.` 和 Return 共用頁面鍵寬度，Space 填滿其間可用空間。需要自訂地球鍵時保留原 stack view fallback，避免窄螢幕重疊。Return 不再依宿主的 `returnKeyType` 切換「完成／搜尋／前往」等文字，iPhone 與 iPad 均固定使用公開 SF Symbol `arrow.turn.down.left`；這是根據系統鍵盤截圖選擇的近似圖示，非可取用的私有鍵帽 asset。
 
-`KeyboardViewController` 在版面配置後，若裝置是 iPhone 且 window scene 的介面方向為橫向，便選取 `landscapePhone`；檢視尚未附著到 window 時，改以 `verticalSizeClass == .compact` 作暫時判斷。若裝置是 iPad、水平尺寸類別為 `regular` 且鍵盤檢視寬度至少 700 點，便選取 `wideIPad`；否則使用 `compact`。初始版面配置前，iPad 仍接受任何非 `compact` 的水平尺寸類別，接著由 `viewWillLayoutSubviews()` 依最終寬度重新協調。從同一裝置 Apple 內建倉頡截圖量得的整體可見高度為縱向 340 點、橫向 428 點；由於 iPadOS 會在第三方鍵盤自訂內容上方另加約 75 點的系統輸入輔助列，`wideIPad` 的自訂內容高度分別設為縱向 265 點與橫向 353 點。即使旋轉前後皆為 `wideIPad`，版面週期也會更新高度約束。iPhone 的 `compact` 縱向配置使用依最新同裝置、同宿主 App 截圖差值校準的 242 點，非寬版或浮動 iPad 的 `compact` 配置仍使用 260 點；`landscapePhone` 使用同一組截圖校準的 187 點。這些 iPhone 自訂內容高度連同系統管理區後，目標整體可見高度分別為縱向 335 點、橫向 207 點。所有版面均以低優先權的按鍵高度與 `.fillEqually` 列分配收納可用空間，避免固定 50 點按鍵連同候選列把鍵盤根視圖撐高。iPhone 緊湊版 Shift／Delete 在直向與橫向分別為 46／88 點寬，頁面鍵為 43／66 點寬，Return 為 93／138 點寬；高度不套用原生量度值，而是盡量填滿各列的可用高度。iPhone 橫向沿用緊湊版的 QWERTY、Shift、Delete、數字符號及底列位置，字母鍵將倉頡字根置左、英文字母置右，但保留原始字母的輸入與 Shift 行為，以及依 `needsInputModeSwitchKey` 決定的地球鍵。iPad 寬版使用以 50 點高度基準建立的固定 11.25 格列：一般字母、數字、符號、左 Shift、逗號及句號各佔一格；Delete、Return 及右 Shift 各佔 1.25 格。第二列以 0.45 格開始並在尾端補 0.55 格，使九個字母鍵與第一、三列同寬。字母列將 Delete 放在第一列、Return 放在第二列，第三列兩端放置 Shift。
+`KeyboardViewController` 在版面配置後，若裝置是 iPhone 且 window scene 的介面方向為橫向，便選取 `landscapePhone`；檢視尚未附著到 window 時，改以 `verticalSizeClass == .compact` 作暫時判斷。若裝置是 iPad、水平尺寸類別為 `regular` 且鍵盤檢視寬度至少 700 點，便選取 `wideIPad`；否則使用 `compact`。初始版面配置前，iPad 仍接受任何非 `compact` 的水平尺寸類別，接著由 `viewWillLayoutSubviews()` 依最終寬度重新協調。從同一裝置 Apple 內建倉頡截圖量得的整體可見高度為縱向 340 點、橫向 428 點；由於 iPadOS 會在第三方鍵盤自訂內容上方另加約 75 點的系統輸入輔助列，`wideIPad` 的自訂內容高度分別設為縱向 265 點與橫向 353 點。即使旋轉前後皆為 `wideIPad`，版面週期也會更新高度約束。iPhone 的 `compact` 縱向基本高度為 237 點，`landscapePhone` 為 204 點，非寬版或浮動 iPad 的 `compact` 配置為 260 點。所有版面均以低優先權的按鍵高度與 `.fillEqually` 列分配收納可用空間，避免固定 50 點按鍵連同候選列把鍵盤根視圖撐高。iPhone 緊湊版 Shift／Delete 在直向與橫向分別為 46／88 點寬，頁面鍵為 43／66 點寬，Return 為 93／138 點寬；高度不套用原生量度值，而是盡量填滿各列的可用高度。iPhone 橫向沿用緊湊版的 QWERTY、Shift、Delete、數字符號及底列位置，字母鍵將倉頡字根置左、英文字母置右，但保留原始字母的輸入與 Shift 行為，以及依 `needsInputModeSwitchKey` 決定的地球鍵。iPad 寬版使用以 50 點高度基準建立的固定 11.25 格列：一般字母、數字、符號、左 Shift、逗號及句號各佔一格；Delete、Return 及右 Shift 各佔 1.25 格。第二列以 0.45 格開始並在尾端補 0.55 格，使九個字母鍵與第一、三列同寬。字母列將 Delete 放在第一列、Return 放在第二列，第三列兩端放置 Shift。
 
 候選捲動列固定為 38 點並保留在上述鍵盤總高度之內，而不是作為額外高度加入。候選區維持其高度；所有版面的按鍵堆疊與按鍵本身使用較低的垂直內容壓縮阻力，讓空間不足時由四列按鍵吸收壓縮，避免候選 placeholder 或候選按鈕的 intrinsic content size 推高根視圖。候選有無不會切換候選列的可見性，因此按鍵位置不會在開始組字時跳動。
 
@@ -333,9 +337,9 @@ macOS 立即插入預設標點候選並記錄其範圍，在替換前驗證用�
 
 | 建置目標 | 產品 | 套件識別碼 | 部署目標 | 版本 |
 | --- | --- | --- | --- | --- |
-| `HybridIME` | macOS 應用程式／輸入法 | `com.sunny.inputmethod.hybridime` | macOS 26.0 | 1.5.1（組建編號 20261130） |
-| `HybridIMEiOS` | iOS／iPadOS 應用程式 | `com.sunny.inputmethod.hybridime.ios` | iOS 26.0 | 1.5.1（組建編號 20261130） |
-| `HybridIMEKeyboard` | 鍵盤延伸功能 | `com.sunny.inputmethod.hybridime.ios.keyboard` | iOS 26.0 | 1.5.1（組建編號 20261130） |
+| `HybridIME` | macOS 應用程式／輸入法 | `com.sunny.inputmethod.hybridime` | macOS 27.0 | 1.6.1（組建編號 20261219） |
+| `HybridIMEiOS` | iOS／iPadOS 應用程式 | `com.sunny.inputmethod.hybridime.ios` | iOS 26.0 | 1.6.1（組建編號 20261219） |
+| `HybridIMEKeyboard` | 鍵盤延伸功能 | `com.sunny.inputmethod.hybridime.ios.keyboard` | iOS 26.0 | 1.6.1（組建編號 20261219） |
 
 所有建置目標都將 Swift 語言版本設定為 5.0。專案沒有 `.xcconfig`、`.swift-version`、`.xcode-version`、CI 矩陣或套件鎖定檔。中繼資料記錄以 Xcode 26.5／26.6 建立或升級，但這不是正式的最低 Xcode 宣告。
 
@@ -343,19 +347,35 @@ macOS 立即插入預設標點候選並記錄其範圍，在替換前驗證用�
 
 ### macOS Info.plist 與權限設定
 
-重要名稱包括 `InputMethodConnectionName=com.sunny.inputmethod.hybridime_Connection`、輸入模式 ID `com.sunny.inputmethod.hybridime.input`、`zh-Hant` 語言與美式鍵盤配置。Debug 使用包含 `get-task-allow` 的 `HybridIME/HybridIMEDebug.entitlements`；Release 沒有權限設定檔。兩種設定都停用 App Sandbox 並啟用強化執行期。
+重要名稱包括 `InputMethodConnectionName=com.sunny.inputmethod.hybridime_Connection`、輸入模式 ID `com.sunny.inputmethod.hybridime.input`、`zh-Hant` 語言與美式鍵盤配置。Debug 使用 `HybridIME/HybridIMEDebug.entitlements` 並指定 CloudKit Development 環境，Release 使用 `HybridIMEMacCloud.entitlements` 並指定 Production。兩種設定都停用 App Sandbox 並啟用強化執行期。
 
 ### 鍵盤 Info.plist
 
-延伸功能端點是 `com.apple.keyboard-service`，主要類別是 `KeyboardViewController`，主要語言是 `zh-Hant`，`IsASCIICapable=true` 且 `RequestsOpenAccess=true`。鍵盤透過 App Group 讀取主 App 設定的診斷按鈕顯示狀態。
+延伸功能端點是 `com.apple.keyboard-service`，主要類別是 `KeyboardViewController`，主要語言是 `zh-Hant`，`IsASCIICapable=true` 且 `RequestsOpenAccess=true`。主 App 與鍵盤使用 `HybridIMEiOSCloud.entitlements`，其中宣告 App Group 與 CloudKit 容器。主 App 的 `HybridIMEiOSInfo.plist` 宣告剪貼簿背景更新所需的任務識別碼及 `fetch` 模式。
 
-### 剪貼簿預覽與貼上
+### 剪貼簿
 
-只有 `hasFullAccess` 為真且鍵盤閒置時，`KeyboardViewController` 才會檢查剪貼簿的文字或網址。預覽把文字限制為單行，HTTP 或 HTTPS 網址只顯示網域。點按預覽時會核對 `UIPasteboard.changeCount`，再透過 `textDocumentProxy.insertText` 插入完整內容。預覽與原始內容暫存在鍵盤記憶體，鍵盤離開畫面時清除。
+#### 本機資料與同步
 
-iOS 可能在讀取預覽時要求跨 App 貼上授權。主 App 的「允許完整取用」連結透過 `UIApplication.openSettingsURLString` 開啟「中英鍵盤」的系統設定頁，並提示使用者可將「從其他 App 貼上」設為「允許」。一般輸入、學習及診斷匯出毋須開啟完整取用。
+`ClipboardHistory` 將文字、網址、圖片中繼資料、分類與排序寫入 `history.json`，圖片另存為以項目 UUID 命名的 `.image` 檔案。macOS 路徑為 `~/Library/Application Support/HybridIME/ClipboardHistory/`。iOS／iPadOS 使用 App Group `group.com.sunny.inputmethod.hybridime.ios` 下的 `ClipboardHistory/`，該目錄排除於裝置備份。
 
-剪貼簿有文字或網址但無法產生預覽時，候選列使用 `UIPasteControl`。`NSItemProvider` 回呼把載入的字串交給 `MainActor`，核對貼上請求及目前的文件識別碼後才插入。空剪貼簿或只有圖片時，候選列顯示原本的提示。跨 App 授權及實際貼上行為仍待真機驗證。
+`history.lock` 的排他鎖協調儲存操作，JSON 以原子方式寫入。未分類的「最近」保留十筆，分類項目另行保留。手動新增與編輯使用 `saveItem`，檢查重複內容並保留原項目的分類與排序。圖片替換先寫入新檔再提交索引，成功後清理舊檔。自動儲存與同步預設關閉，手動儲存可獨立使用。
+
+啟用同步時，`ClipboardCloudSession` 在 `iCloud.com.sunny.inputmethod.hybridime.ios` 的 CloudKit 私人資料庫合併剪貼簿項目、圖片、分類、排序與刪除紀錄。同步核對帳戶及本機修訂，對可重試的衝突重新讀取並合併。macOS 與鍵盤面板先顯示本機紀錄，開啟時嘗試同步；iOS 主 App 另有手動同步及背景更新工作。
+
+#### macOS 面板
+
+選單列圖示、浮動按鈕與 `Control + Shift + V` 可開啟不啟用應用程式的 `NSPanel`。面板支援保存目前剪貼簿、輸入文字或網址、選擇圖片檔案與編輯項目。工具提示根據游標所處的控制項範圍顯示，提示視窗忽略滑鼠事件。項目按鈕可在面板未取得焦點時接收第一下點擊。
+
+有效的 InputMethodKit 輸入欄可直接插入文字或網址。圖片和無有效輸入欄的文字路徑先寫入系統剪貼簿，核對剪貼簿版本、原本的前景 App 及事件傳送權限後嘗試送出 `⌘V`。前置條件未通過時，面板會顯示相應提示。
+
+#### iOS／iPadOS 鍵盤面板
+
+鍵盤閒置且 `hasFullAccess` 時，候選列提供剪貼簿面板入口，以及文字／網址的預覽或 `UIPasteControl`。HTTP／HTTPS 預覽只顯示網域。快速貼上核對剪貼簿版本或貼上請求與文件識別碼，再透過 `textDocumentProxy.insertText` 插入完整內容。iOS 可能要求跨 App 貼上授權。
+
+手動輸入文字與網址使用本機草稿。新增或替換圖片由面板內的系統 `PasteButton` 接收 `NSItemProvider` 圖片資料，並在 `KeyboardClipboardStorage` 的 utility queue 儲存及產生限尺寸的縮圖。面板核對鍵盤可見狀態、完整取用及原本文件。儲存結果與「完成」位於頂列，預覽按鍵盤剩餘空間等比例顯示。選取已儲存的圖片時，鍵盤將圖片複製到本機系統剪貼簿，使用者可在宿主輸入欄貼上。
+
+主 App 提供自動儲存及 iCloud 同步設定。圖片新增與替換在鍵盤面板完成。一般輸入、學習與鍵盤私有診斷仍可在未開啟完整取用時使用。
 
 ### 鍵盤隱私權資訊清單與歸屬聲明
 
@@ -367,7 +387,7 @@ iOS 可能在讀取預覽時要求跨 App 貼上授權。主 App 的「允許完
 
 執行期原始碼不會讀取環境變數。`Scripts/release.sh` 辨識 `HYBRIDIME_NOTARY_PROFILE`、`HYBRIDIME_RESUME_AFTER_APP_NOTARIZATION` 與 `HYBRIDIME_RELEASE_ROOT_OVERRIDE`；這些是僅供發行使用的控制項。`HYBRIDIME_NOTARY_PROFILE` 預設為共用設定檔 `sunny-notary-WX793X49GJ`；設定檔名稱可記錄，對應的 Keychain 憑證內容與密碼不得寫入儲存庫。指令前的環境變數指派只影響該次執行，不會改寫腳本預設值。
 
-發行腳本解析 `HybridIME` macOS scheme 的 Debug 與 Release 建置設定，要求版本 `1.5.1`、組建編號 `20261021`、部署目標 `26.0`，以及預期的 macOS 建置目標與套件識別碼。Xcode 專案目前的組建編號為 `20261130`，與腳本的要求有出入，按目前設定執行前置檢查會停止發行流程。第 12 節保留 2026-10-21 的 macOS 發行驗證紀錄。
+發行腳本解析 `HybridIME` macOS scheme 的 Debug 與 Release 建置設定，要求版本 `1.5.1`、組建編號 `20261021`、部署目標 `26.0`，以及預期的 macOS 建置目標與套件識別碼。目前專案設定為 `1.6.1`／`20261219`／macOS `27.0`，按目前設定執行前置檢查會停止發行流程。第 12 節保留 2026-10-21 的 macOS 發行驗證紀錄。
 
 封存後以 `vtool -show-build` 取得 Mach-O 部署資訊，再以 `/usr/bin/awk` 比較 `minos` 欄位：必須恰有兩筆，且均等於 `HYBRIDIME_DEPLOYMENT_TARGET`。此檢查不依賴 `rg` 的輸出格式；另以 `lipo -archs` 顯示架構。腳本可在任意目錄透過 `GIT_PAGER=cat zsh ~/Documents/Xcode/HybridIME/Scripts/release.sh` 執行，避免內部 `git diff --check` 進入分頁器。成功訊息只會在 SHA-256 產生後顯示；成品預設存放於 `/private/tmp`，必須另存。腳本不會建立 Git commit／tag 或 GitHub Release。
 
@@ -379,7 +399,7 @@ iOS 可能在讀取預覽時要求跨 App 貼上授權。主 App 的「允許完
 - 大多數 SQLite 準備、繫結與步驟執行失敗都會靜默回傳空值；沒有具型別的公開錯誤模型、重試或退避機制。
 - macOS 缺少伺服器識別碼時，Debug 會觸發斷言且不建立 `IMKServer`。
 - 候選替換會檢查目前宿主的範圍／尾綴，文字狀態過期時採取失敗即拒絕。
-- 沒有面向使用者的錯誤橫幅、診斷畫面、日誌編修層或自動復原 UI。
+- 剪貼簿面板提供儲存、貼上與同步的狀態訊息；iOS 診斷可匯出近期紀錄。
 
 記錄的錯誤包含資源名稱或本機錯誤描述；原始碼不會刻意記錄輸入文字、候選或憑證。
 
@@ -387,9 +407,10 @@ iOS 可能在讀取預覽時要求跨 App 貼上授權。主 App 的「允許完
 
 `KeyboardViewController` 以 `OSLog.Logger` 的 `notice` 層級寫入系統 Unified Logging，subsystem 為 `com.sunny.inputmethod.hybridime.ios.keyboard`，category 為 `KeyboardDiagnostic`。鍵盤亦在自己的私有容器保存 `Application Support/KeyboardDiagnostics/current.log` 及 `previous.log`。每份最多 32 KiB，按 UTC 事件時間記錄。檔案在背景序列讀寫，以原子方式替換，目錄排除備份。尚未寫入的本機事件可能在程序突然終止時遺失。
 
-iOS 主 App 與鍵盤 extension 共用 App Group `group.com.sunny.inputmethod.hybridime.ios`，兩個目標都使用 `HybridIMEiOSDiagnostics.entitlements`。主 App 只寫入 `diagnostic-button` 顯示設定，鍵盤在 `viewWillAppear` 於背景重新讀取。未設定時預設隱藏，暫時無法讀取則沿用該控制器上次成功的值或預設值。診斷及學習資料都保留在鍵盤私有容器，格式 8 曾寫入共享容器的舊紀錄不會繼續更新，也不會匯入私有紀錄。
+iOS 主 App 在 App Group 寫入 `diagnostic-button` 顯示設定，鍵盤於 `viewWillAppear` 在背景讀取，未設定時預設隱藏。鍵盤獲允許完整取用時，`KeyboardDiagnosticStore` 亦嘗試在 App Group 的 `KeyboardDiagnostics/` 保留同樣有輪替上限的副本。共用紀錄使用非阻塞的檔案鎖協調讀寫，主 App 的「鍵盤診斷」可讀取並分享成功保存的副本。學習資料維持在鍵盤私有容器。
 
-- `view.loaded`：控制器載入，附版本、build 及 `diagnosticFormat=9`；一般控制器事件附 PID、程序 session UUID、控制器 UUID 及遞增序號，可區分同程序視圖重建與新程序啟動。最早版本沒有 `diagnosticFormat`；格式 2 加入初始化階段及欄位實際數值，格式 3 加入存活數量及釋放紀錄，格式 4 加入隱藏清理／重建及程序記憶體用量，格式 5 加入驗證碼／安全輸入旗標及欄位狀態的回呼前後取樣，格式 6 延後完整按鍵建立，並在控制器結束後移除自建介面。格式 7 移除欄位屬性的診斷取樣。格式 8 將預覽、問題標記和分享移至主 App。格式 9 恢復鍵盤私有紀錄及匯出，主 App 控制是否顯示按鈕。
+- `view.loaded`：控制器載入，附版本、build 及目前的 `diagnosticFormat=11`。一般控制器事件附 PID、程序 session UUID、控制器 UUID 及遞增序號，可區分同程序視圖重建與新程序啟動。
+- `clipboard.appearance.*`、`clipboard.panel.*`：記錄鍵盤出現時的剪貼簿檢查及面板生命週期、耗時與結果。這些事件只記錄診斷中繼資料。
 - `liveLoadedControllers`：目前程序內，已執行 `viewDidLoad` 且仍存活的控制器數量，使用 `NSHashTable` 弱引用追蹤，不保留控制器。這不是顯示中的鍵盤數量，也不包括尚未載入 view 的控制器；系統可能暫時保留多個實例，不能只憑數量大於 1 判定洩漏。
 - `controller.released`：控制器執行 `deinit` 後，將控制器 UUID、當時 UTC 時間（`releasedAt`）及自建 UI 引用交給 main actor；不捕捉控制器本身，也不存取或修改 UIKit 私有欄位。格式 6 在指定自建約束停用、root 移除、按鍵／候選清空及手勢／圖層移除後寫入 `appInterfaceDetached=true`。這只表示這些清理操作已執行，不代表全部物件或程序記憶體已釋放；Task 自己仍可能短暫持有清理所需的引用。此事件沒有控制器序號、版面或顯示狀態；行首時間及 `liveLoadedControllers` 是延後寫入時的狀態，可能已有其他控制器載入／釋放。未載入 view 的控制器亦可能產生釋放事件。程序被強制終止時不保證執行 `deinit` 或寫完這筆紀錄；缺少事件不能單獨證明洩漏。
 - `view.initialization`：`interface.begin`（開始建立外殼）、`interface.ready`（外殼建立完成）、`input.ready`（滑動輸入及外觀監聽設定完成）在首次 `viewDidLoad` 記錄；格式 6 的 `view.ready` 只表示外殼及初始外觀完成。`keyboard.ready`／`composition.ready` 改在 `viewWillAppear` 需要首次建立或重建完整按鍵／候選時記錄，接着記錄 `memory.resourcesRestored`；因此同一控制器可以有多輪。格式 5 以前這兩個階段也在 `viewDidLoad` 內。若缺少下一階段，只能縮小未完成或未留下紀錄的範圍，不能單靠它判定卡死或崩潰。
@@ -437,14 +458,14 @@ iPhone 收集方法（毋須 Mac 或「允許完整取用」）：
 
 ## 11. 安全性與隱私
 
-- 執行期離線，沒有驗證、權杖、Keychain、TLS、WebView、雲端或分析程式碼。
-- iOS 的 App Group 只用於主 App 寫入診斷按鈕顯示設定。離線詞典與學習維持各自儲存路徑，毋須開啟完整取用。
+- 一般輸入使用離線詞庫與本機學習。剪貼簿同步由使用者啟用並使用 Apple CloudKit 私人資料庫。
+- iOS 的 App Group 保存剪貼簿紀錄、診斷按鈕設定與可供主 App 匯出的診斷副本。離線詞典與學習有各自的儲存路徑，毋須開啟完整取用。
 - 靜態 SQLite 是唯讀；學習 SQLite 位於本機，但沒有應用程式層級加密。
 - 鍵盤的隱私權資訊清單宣告不追蹤且不收集資料，並依 SystemBootTime 理由 `35F9.1` 使用 `systemUptime` 進行本機 Shift 雙擊時間判斷。
 - 宿主應用程式說明學習資料保留在鍵盤延伸功能的本機容器、不會傳送，且刪除應用程式（及其延伸功能）後會移除。它也說明在安全欄位、電話／姓名-電話欄位，或宿主停用第三方鍵盤的欄位中，iOS 會使用系統鍵盤。
 - macOS App Sandbox 是目前 InputMethodKit 建置目標設定的一部分，且已停用。強化執行期已啟用，但本文件不將此設定等同於已驗證的簽署發行版。
 - SQL 查詢值使用準備好的繫結。資料集資料表／欄位選擇器是內部固定字串。
-- 只有在候選上下文與替換防護所需時才讀取宿主文字；原始碼沒有上傳路徑。
+- 宿主文字僅供候選上下文與替換防護使用，該內容不參與剪貼簿同步。
 - 沒有可檢視或清除學習資料的 UI，也沒有針對不同代碼／上下文的文件化保留期限。只有每個已學習中文上下文的候選數量受到限制。
 - `Scripts/release.sh` 中存在發行簽署、公證、封裝釘選與 Gatekeeper 檢查；一般開發不會執行這些外部驗證，其存在也不代表發行版已完成。
 
@@ -513,6 +534,8 @@ swiftc -module-cache-path /tmp/hybridime-module-cache-keyboard \
 ```
 
 ### 本次工作已驗證
+
+剪貼簿與診斷更新後，macOS、iOS 主 App 與鍵盤延伸功能均通過 Swift 靜態型別檢查。專案設定、Info.plist、entitlements 與鍵盤隱私權資訊清單通過 `plutil -lint`。Xcode Build/Test 由使用者手動執行，跨 App 貼上、圖片預覽、診斷匯出及 iCloud 同步仍待裝置驗證。
 
 2026-10-21 的 macOS 1.5.1（組建編號 20261021）發行封裝：
 

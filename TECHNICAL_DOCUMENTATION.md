@@ -218,6 +218,21 @@ open "$HOME/Library/Input Methods/HybridIME.app"
 
 本機 Debug 更新可由使用者在 Xcode 以 `HybridIME` scheme 執行 Run、Stop，切換至 ABC 後結束 `HybridIME` 程序，再將 `Build/Products/Debug/HybridIME.app` 複製至 `~/Library/Input Methods/`。若舊 App 正在使用中，須先停止執行程序才能替換；舊版備份應放在 `Input Methods` 之外。替換後以 `lsregister -f` 重新註冊，重啟 `TextInputMenuAgent`，並從正式安裝路徑開啟 App。此流程不包含 Developer ID 封存、公證或發佈；實際候選行為仍須在文字用戶端驗證。
 
+### macOS 輸入診斷
+
+兩種診斷均以 `OSLog` 寫入 macOS 統一日誌，subsystem 為 `com.sunny.inputmethod.hybridime`。直接在「主控台」（Console）開始串流，按類別篩選。
+
+| 類別 | 記錄範圍 |
+| --- | --- |
+| `InputSourceDiagnostic` | `AppDelegate` 於啟動時記錄當前來源，接收 `kTISNotifySelectedKeyboardInputSourceChanged` 後重新查詢來源。來源有變化時記錄 `previous`、`current` 與前景 App 的 bundle ID。控制器另記錄 `client activated` 和 `client deactivated`，便於對照視窗或文字欄切換。 |
+| `CangjieDiagnostic` | 控制器以 App ID、控制器識別及事件序號關聯字根事件。記錄收到的 ASCII 字母、組字前後、瀏覽器首鍵傳遞與接續、組字清空，以及實際解碼碼串、首個字典比對、首個可見倉頡候選、候選列首項及選取的倉頡候選。 |
+
+「詳細倉頡診斷（記錄字根及候選）」開關只在目前 HybridIME 程序內有效，預設關閉，重新啟動後重設。它也控制既有的 `ObsidianDiagnostic`，後者只記錄 Obsidian 的組字中繼資料，例如選取範圍、長度與修飾鍵狀態。診斷毋須系統「輸入監察」權限。詳細日誌可能包含 HybridIME 收到的英文字母及對應候選，因此應使用測試文字，分享日誌前先檢視內容。
+
+排查首碼遺漏時，先找第一個 `key received`，再查看 `key finished` 與 `decode code=`。例如 `hqi` 若送進解碼時已成為 `qi`，可往前查 `h` 是否到達、是否交給瀏覽器，或組字是否被清空。若 `decode code=hqi` 仍有問題，可對照字典比對、可見候選及候選列首項。選取來源通知只在 HybridIME 程序運行時可記錄，且沒有提供切換原因。控制器停用事件也可能由焦點變動觸發，需與來源 ID 的變化對照。
+
+安裝後可依序驗證 `HybridIME → U.S. → HybridIME` 有兩次來源變化、預設關閉時輸入 `hqi` 沒有詳細字根記錄，以及啟用後可追溯 `hqi → 我` 的輸入與候選流程。靜態檢查涵蓋 Swift 語法及診斷程式碼的獨立編譯器檢查，實際輸入選單、通知傳遞及日誌由使用者手動驗證。
+
 ### 詞彙包裝層
 
 macOS `StaticLexicon` 以 `SQLITE_OPEN_FULLMUTEX` 唯讀開啟資料庫、啟用 `query_only`、每批最多處理 32 個鍵值，並維持 256 項 FIFO 快取。iOS `OfflineLexicon` 在主 actor 上使用唯讀 `SQLITE_OPEN_NOMUTEX` 與 128 項 FIFO 快取。

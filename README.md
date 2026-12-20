@@ -152,7 +152,16 @@ open "$APP"
 
 macOS 控制器會以 `IMKTextInput.insertText` 直接插入並自行追蹤可替換範圍，不以 InputMethodKit marked text 保存字母組字。狀態清理不會呼叫 `updateComposition()`；`composedString(_:)` 只保留作為 InputMethodKit 協定介面，並明確回傳 `NSString`。
 
-瀏覽器起始輸入另有原始按鍵傳遞流程，讓尚未編輯的儲存格有機會進入編輯模式。Safari 的 Google Sheets 文字與數字輸入已由使用者確認；新增的符號首鍵流程會沿用已插入的原始符號，避免重複送字，只有回讀文字與游標均吻合時才顯示候選。符號輸入與候選切換、中文候選替換、其他瀏覽器及 `=` 公式模式仍需分別驗證。暫時診斷紀錄程式碼已移除。
+瀏覽器起始輸入另有原始按鍵傳遞流程，讓尚未編輯的儲存格有機會進入編輯模式。Safari 的 Google Sheets 文字與數字輸入已由使用者確認；新增的符號首鍵流程會沿用已插入的原始符號，避免重複送字，只有回讀文字與游標均吻合時才顯示候選。符號輸入與候選切換、中文候選替換、其他瀏覽器及 `=` 公式模式仍需分別驗證。
+
+#### macOS 輸入診斷
+
+在 macOS「主控台」（Console）選取本機、開始串流，再按類別篩選。
+
+- **`InputSourceDiagnostic`** 自動記錄輸入來源切換前後的 ID、前景 App，以及 HybridIME 控制器的啟用與停用。可先切換 `HybridIME → U.S. → HybridIME` 驗證記錄。
+- **`CangjieDiagnostic`** 用於追蹤倉頡首碼遺漏。選取 HybridIME 後，在輸入選單勾選「詳細倉頡診斷（記錄字根及候選）」，再以 `hqi`（竹手戈）等測試組合重現。詳細記錄預設關閉，重啟 HybridIME 會關閉，亦可在選單手動關閉。重現期間宜使用測試文字，因日誌會保留送進組字的英文字母及候選。
+
+詳見[技術文件的 macOS 輸入診斷](TECHNICAL_DOCUMENTATION.md#macos-輸入診斷)。
 
 ### iOS／iPadOS
 

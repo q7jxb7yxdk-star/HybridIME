@@ -70,13 +70,12 @@ struct MacClipboardPanelView: View {
     @State private var categoryName = ""
     @State private var errorMessage: String?
     @State private var editingItem: MacClipboardHistory.Clip?
-    @State private var itemText = ""
+    @State private var itemDraft = MacClipboardItemDraft()
     @State private var usesImage = false
     @State private var itemImage: Data?
     @State private var imageName: String?
     @State private var showsImagePicker = false
     @FocusState private var renameFieldFocused: Bool
-    @FocusState private var itemEditorFocused: Bool
 
     private var hasCategoryName: Bool {
         !categoryName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -457,35 +456,36 @@ struct MacClipboardPanelView: View {
                     .clipboardTooltip(editingItem == nil ? "選擇要新增的圖片" : "選擇要替換的圖片", using: tooltips)
                 Spacer()
             } else {
-                TextEditor(text: $itemText)
-                    .accessibilityLabel("文字")
-                    .focused($itemEditorFocused)
+                MacClipboardItemTextEditor(draft: itemDraft)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .padding(4)
                     .border(.quaternary)
+                    .task {
+                        onEditFocus()
+                        if let editor = itemDraft.editor {
+                            editor.window?.makeFirstResponder(editor)
+                        }
+                    }
             }
             HStack {
                 Button("取消") { finishItemEditing() }
                     .clipboardTooltip(editingItem == nil ? "取消新增項目" : "取消編輯項目", using: tooltips)
                 Button("儲存") { saveItem() }
-                    .disabled(!itemContent.canSave)
+                    .disabled(!canSaveItem)
                     .clipboardTooltip(editingItem == nil ? "儲存新項目" : "儲存項目變更", using: tooltips)
             }
         }
         .padding(.horizontal, 8)
-        .task {
-            onEditFocus()
-            itemEditorFocused = !usesImage
-        }
-        .onChange(of: usesImage) { _, image in itemEditorFocused = !image }
     }
 
-    private var itemContent: ClipboardHistory.ItemContent {
-        usesImage ? .image(itemImage ?? Data()) : .text(itemText)
+    private var canSaveItem: Bool {
+        let content: ClipboardHistory.ItemContent = usesImage ? .image(itemImage ?? Data()) : .text(itemDraft.text)
+        return content.canSave
     }
 
     private func beginItemEditing(_ item: MacClipboardHistory.Clip? = nil) {
         editingItem = item
-        itemText = item?.text ?? ""
+        itemDraft.text = item?.text ?? ""
         usesImage = item?.kind == .image
         itemImage = nil
         imageName = nil
@@ -500,7 +500,8 @@ struct MacClipboardPanelView: View {
         editingItem = nil
         itemImage = nil
         imageName = nil
-        itemText = ""
+        itemDraft.editor = nil
+        itemDraft.text = ""
         errorMessage = nil
     }
 
@@ -519,8 +520,9 @@ struct MacClipboardPanelView: View {
     }
 
     private func saveItem() {
+        let content: ClipboardHistory.ItemContent = usesImage ? .image(itemImage ?? Data()) : .text(itemDraft.textForSaving())
         let saved = perform {
-            selection.selectedID = try history.saveItem(itemContent, replacing: editingItem, in: selection.categoryID)
+            selection.selectedID = try history.saveItem(content, replacing: editingItem, in: selection.categoryID)
         }
         if saved { finishItemEditing() }
     }
@@ -615,6 +617,43 @@ struct MacClipboardPanelView: View {
             return false
         }
     }
+}
+
+@MainActor
+@Observable
+private final class MacClipboardItemDraft: NSObject, NSTextViewDelegate {
+    var text = ""
+    @ObservationIgnored weak var editor: NSTextView?
+
+    func textDidChange(_ notification: Notification) {
+        guard let editor, notification.object as? NSTextView === editor else { return }
+        text = editor.string
+    }
+
+    func textForSaving() -> String {
+        guard let editor else { return text }
+        if editor.hasMarkedText() { editor.unmarkText() }
+        text = editor.string
+        return text
+    }
+}
+
+private struct MacClipboardItemTextEditor: NSViewRepresentable {
+    let draft: MacClipboardItemDraft
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSTextView.scrollableTextView()
+        let editor = scrollView.documentView as! NSTextView
+        editor.isRichText = false
+        editor.font = .systemFont(ofSize: NSFont.systemFontSize)
+        editor.string = draft.text
+        editor.setAccessibilityLabel("文字")
+        draft.editor = editor
+        editor.delegate = draft
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {}
 }
 
 final class MacClipboardTooltipAnchor: NSView {

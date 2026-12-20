@@ -100,7 +100,9 @@ final class MacClipboardHistory {
     }
 
     func saveItem(_ content: ClipboardHistory.ItemContent, replacing item: Clip?, in categoryID: UUID?) throws -> UUID {
-        let id = try ClipboardHistory.saveItem(content, replacing: item, in: categoryID)
+        let id = try ClipboardHistory.saveItem(
+            content, replacing: item, in: categoryID, preservingMatchingRecentText: true
+        )
         status = nil
         refresh()
         return id

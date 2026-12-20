@@ -68,6 +68,15 @@ final class InputMethodController: IMKInputController {
     private var learnedChineseContext = ""
     private var suppressAssociationsUntilNextInput = false
     private var hasRegisteredLifecycleObservers = false
+    private static let inputSourceLogger = Logger(
+        subsystem: "com.sunny.inputmethod.hybridime",
+        category: "InputSourceDiagnostic"
+    )
+    private static let cangjieLogger = Logger(
+        subsystem: "com.sunny.inputmethod.hybridime",
+        category: "CangjieDiagnostic"
+    )
+    private static var detailedDiagnosticsEnabled = false
     // Temporary diagnostics for the Obsidian delete-and-retype issue.
     private static let obsidianLogger = Logger(
         subsystem: "com.sunny.inputmethod.hybridime",
@@ -75,8 +84,43 @@ final class InputMethodController: IMKInputController {
     )
     private var diagnosticEventSequence = 0
 
+    override func menu() -> NSMenu! {
+        let menu = NSMenu()
+        let item = menu.addItem(
+            withTitle: "詳細倉頡診斷（記錄字根及候選）",
+            action: #selector(toggleDetailedDiagnostics(_:)),
+            keyEquivalent: ""
+        )
+        item.state = Self.detailedDiagnosticsEnabled ? .on : .off
+        return menu
+    }
+
+    @objc private func toggleDetailedDiagnostics(_ sender: Any?) {
+        Self.detailedDiagnosticsEnabled.toggle()
+        Self.cangjieLogger.notice("detailed enabled=\(Self.detailedDiagnosticsEnabled)")
+    }
+
+    private func traceCangjie(_ message: @autoclosure () -> String) {
+        guard Self.detailedDiagnosticsEnabled else { return }
+        let appID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
+        let controller = String(describing: ObjectIdentifier(self))
+        let detail = message()
+        Self.cangjieLogger.notice(
+            "app=\(appID, privacy: .public) controller=\(controller, privacy: .public) event=\(self.diagnosticEventSequence) \(detail, privacy: .public)"
+        )
+    }
+
+    private func traceInputClient(_ stage: String) {
+        let appID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
+        let controller = String(describing: ObjectIdentifier(self))
+        Self.inputSourceLogger.notice(
+            "client \(stage, privacy: .public) app=\(appID, privacy: .public) controller=\(controller, privacy: .public)"
+        )
+    }
+
     private func traceObsidian(_ stage: String, client sender: Any? = nil) {
-        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "md.obsidian"
+        guard Self.detailedDiagnosticsEnabled,
+              NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "md.obsidian"
         else { return }
         let inputClient = sender as? IMKTextInput
         let selection = inputClient.map { NSStringFromRange($0.selectedRange()) } ?? "unavailable"
@@ -109,13 +153,31 @@ final class InputMethodController: IMKInputController {
 
         registerLifecycleObserversIfNeeded()
         diagnosticEventSequence += 1
-        let diagnosticKey = event.type == .keyDown || event.type == .flagsChanged
-            ? " keyCode=\(event.keyCode)" : ""
         traceObsidian(
-            "event.begin type=\(event.type.rawValue)\(diagnosticKey) modifiers=\(event.modifierFlags.rawValue)",
+            "event.begin type=\(event.type.rawValue) modifiers=\(event.modifierFlags.rawValue)",
             client: sender
         )
         defer { traceObsidian("event.end", client: sender) }
+
+        let diagnosticRoot: String?
+        if Self.detailedDiagnosticsEnabled,
+           event.type == .keyDown,
+           event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+           let characters = event.characters,
+           characters.utf8.count == 1,
+           let ascii = characters.utf8.first,
+           (65...90).contains(ascii) || (97...122).contains(ascii)
+        {
+            diagnosticRoot = characters
+            traceCangjie("key received=\(characters) before=\(buffer.debugDescription)")
+        } else {
+            diagnosticRoot = nil
+        }
+        defer {
+            if let diagnosticRoot {
+                traceCangjie("key finished=\(diagnosticRoot) after=\(buffer.debugDescription)")
+            }
+        }
 
         let clipboard = MacClipboardWindowController.shared
         defer { clipboard.track(controller: self, sender: sender) }
@@ -126,6 +188,9 @@ final class InputMethodController: IMKInputController {
         if event.type == .keyDown {
             adoptPendingBrowserInput(from: sender)
             // Never adopt an older key after a subsequent edit or navigation.
+            if let pendingBrowserInput, !pendingBrowserInput.isPunctuation {
+                traceCangjie("browser adoption discarded: insertion was not verified before the next key")
+            }
             pendingBrowserInput = nil
             if clipboard.handleKey(event, controller: self) { return true }
         }
@@ -306,9 +371,11 @@ final class InputMethodController: IMKInputController {
         isSelectingPunctuation = false
         lastPassthroughPunctuationUsesFullWidth = nil
         if beginBrowserInputIfNeeded(characters, client: sender) {
+            traceCangjie("key passed to browser root=\(characters)")
             return false
         }
         guard insertDirectCharacter(characters, into: sender) else {
+            traceCangjie("key insertion unavailable root=\(characters)")
             return false
         }
         buffer.append(characters)
@@ -387,6 +454,9 @@ final class InputMethodController: IMKInputController {
               let application = NSWorkspace.shared.frontmostApplication,
               application.processIdentifier == pending.applicationPID
         else {
+            if !pending.isPunctuation {
+                traceCangjie("browser adoption cancelled: input client or app changed")
+            }
             pendingBrowserInput = nil
             return
         }
@@ -426,6 +496,7 @@ final class InputMethodController: IMKInputController {
             return
         }
         buffer = pending.text
+        traceCangjie("browser adopted root=\(pending.text)")
         directComposition = DirectComposition(range: range)
         refreshComposition(client: sender)
     }
@@ -441,7 +512,7 @@ final class InputMethodController: IMKInputController {
         }
 
         if !buffer.isEmpty, !directCompositionMatches(in: inputClient) {
-            resetState()
+            resetState(reason: "host composition no longer matches")
         }
 
         let selection = inputClient.selectedRange()
@@ -605,10 +676,12 @@ final class InputMethodController: IMKInputController {
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        traceInputClient("activated")
         MacClipboardWindowController.shared.track(controller: self, sender: sender)
     }
 
     override func deactivateServer(_ sender: Any!) {
+        traceInputClient("deactivated")
         MacClipboardWindowController.shared.stopTracking(controller: self)
         resetState()
         super.deactivateServer(sender)
@@ -668,6 +741,11 @@ final class InputMethodController: IMKInputController {
             availableCandidates: cangjieCandidates.first.map { [$0.text] } ?? [buffer]
         )
         applySmartPrediction(prediction)
+        if hasCangjieCode, !buffer.isEmpty {
+            traceCangjie(
+                "decode code=\(buffer.lowercased()) firstMatch=\(staticCangjieCandidates.first?.text ?? "-") firstVisibleCangjie=\(cangjieCandidates.first?.text ?? "-") firstShown=\(currentCandidates.first ?? "-")"
+            )
+        }
 
         if buffer.isEmpty {
             CandidateWindowController.shared.hide()
@@ -871,6 +949,9 @@ final class InputMethodController: IMKInputController {
 
     private func resetState(reason: String = #function, line: Int = #line) {
         traceObsidian("reset caller=\(reason):\(line)")
+        if !buffer.isEmpty {
+            traceCangjie("composition cleared reason=\(reason):\(line) code=\(buffer)")
+        }
         buffer = ""
         directComposition = nil
         pendingBrowserInput = nil
@@ -917,6 +998,7 @@ final class InputMethodController: IMKInputController {
               currentCandidateActions.indices.contains(index) else { return false }
         switch currentCandidateActions[index] {
         case .cangjie(let text, let code):
+            traceCangjie("candidate selected code=\(buffer) candidate=\(text)")
             smartCandidateRanker.forget(code: code, candidate: text)
             refreshComposition(client: sender)
         case .rawCommit(let text), .commit(let text):
@@ -1219,6 +1301,9 @@ final class InputMethodController: IMKInputController {
     }
 
     private func clearMarkedCompositionAfterCommit() {
+        if !buffer.isEmpty {
+            traceCangjie("composition cleared reason=commit code=\(buffer)")
+        }
         buffer = ""
         directComposition = nil
         currentCandidates = []
@@ -1361,6 +1446,9 @@ final class InputMethodController: IMKInputController {
         )
         currentCandidateActions = currentCandidates.map(CandidateAction.commit)
         smartPredictionIndex = nil
+        if !buffer.isEmpty {
+            traceCangjie("composition cleared reason=punctuation code=\(buffer)")
+        }
         buffer = ""
         directComposition = nil
         isSelectingPunctuation = true

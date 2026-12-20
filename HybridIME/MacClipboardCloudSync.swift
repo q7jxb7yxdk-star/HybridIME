@@ -10,6 +10,7 @@ final class MacClipboardCloudSync: NSObject {
     private var isEnabling = false
     private var panelIsOpen = false
     private var needsFollowUp = false
+    private var pendingCategorizedTextRestore = false
     private var showsResult = false
 
     private(set) var enabled = false
@@ -44,6 +45,7 @@ final class MacClipboardCloudSync: NSObject {
                 refreshSettings()
                 stopPanelRefresh()
                 needsFollowUp = false
+                pendingCategorizedTextRestore = false
                 showsResult = false
                 syncTask?.cancel()
                 history.cloudStatus = nil
@@ -65,24 +67,29 @@ final class MacClipboardCloudSync: NSObject {
         stopPanelRefresh()
     }
 
-    func requestSync(afterLocalChange: Bool = false, showResult: Bool = false) {
+    func requestSync(
+        afterLocalChange: Bool = false, showResult: Bool = false, restoringMissingCategorizedText: Bool = false
+    ) {
         guard enabled else { return }
 
         if showResult {
             showsResult = true
             history.cloudStatus = "正在同步剪貼簿…"
         }
+        if restoringMissingCategorizedText { pendingCategorizedTextRestore = true }
         if let syncTask {
-            if afterLocalChange || syncTask.isCancelled { needsFollowUp = true }
+            if afterLocalChange || restoringMissingCategorizedText || syncTask.isCancelled { needsFollowUp = true }
             return
         }
 
+        let restoreCategorizedText = pendingCategorizedTextRestore
+        pendingCategorizedTextRestore = false
         syncTask = Task { @MainActor [weak self] in
-            await self?.synchronize()
+            await self?.synchronize(restoringMissingCategorizedText: restoreCategorizedText)
         }
     }
 
-    private func synchronize() async {
+    private func synchronize(restoringMissingCategorizedText: Bool) async {
         defer {
             syncTask = nil
             refreshSettings()
@@ -92,9 +99,10 @@ final class MacClipboardCloudSync: NSObject {
             }
         }
         do {
-            try await session.synchronize()
+            try await session.synchronize(restoringMissingCategorizedText: restoringMissingCategorizedText)
             guard !Task.isCancelled else { return }
             history.refresh()
+            guard !pendingCategorizedTextRestore else { return }
             history.cloudStatus = showsResult ? "剪貼簿已同步。" : nil
             showsResult = false
         } catch is CancellationError {
@@ -104,9 +112,11 @@ final class MacClipboardCloudSync: NSObject {
         } catch where Self.isDifferentAccount(error) {
             try? ClipboardHistory.disableCloudSync()
             stopPanelRefresh()
+            pendingCategorizedTextRestore = false
             showsResult = false
             history.cloudStatus = message(for: error)
         } catch {
+            guard !pendingCategorizedTextRestore else { return }
             showsResult = false
             history.cloudStatus = message(for: error)
         }

@@ -7,6 +7,7 @@ import SwiftUI
 private final class MacClipboardPanel: NSPanel {
     var onCancel: (() -> Void)?
     var onKeyDown: ((NSEvent) -> Bool)?
+    var isEditingItem: (() -> Bool)?
     let tooltips = MacClipboardTooltips()
 
     override var canBecomeKey: Bool { true }
@@ -16,7 +17,13 @@ private final class MacClipboardPanel: NSPanel {
         onCancel?()
     }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if handleItemEditingShortcut(event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, handleItemEditingShortcut(event) { return }
         switch event.type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown:
             tooltips.dismissForInteraction()
@@ -26,6 +33,29 @@ private final class MacClipboardPanel: NSPanel {
         if event.type == .keyDown, attachedSheet == nil, !(firstResponder is NSTextView),
            onKeyDown?(event) == true { return }
         super.sendEvent(event)
+    }
+
+    private func handleItemEditingShortcut(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift, .function])
+        guard event.type == .keyDown, modifiers == .command,
+              isKeyWindow, attachedSheet == nil, isEditingItem?() == true,
+              let editor = firstResponder as? NSTextView, editor.isEditable, !editor.isFieldEditor else {
+            return false
+        }
+
+        // The nonactivating panel can receive these events without an Edit menu.
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "a":
+            editor.selectAll(nil)
+        case "c":
+            editor.copy(nil)
+        case "v":
+            editor.paste(nil)
+        default:
+            return false
+        }
+        tooltips.dismissForInteraction()
+        return true
     }
 }
 
@@ -194,6 +224,7 @@ final class MacClipboardWindowController: NSObject {
         panel.becomesKeyOnlyIfNeeded = true
         panel.onCancel = { [weak self] in self?.closePanel() }
         panel.onKeyDown = { [weak self] in self?.handlePanelNavigation($0) == true }
+        panel.isEditingItem = { [weak self] in self?.selection.isEditingItem == true }
         configure(panel)
         return panel
     }()
@@ -409,7 +440,7 @@ final class MacClipboardWindowController: NSObject {
 
     @objc private func syncClipboardNow() {
         if !panelIsOpen { togglePanel(anchor: statusAnchor()) }
-        cloudSync.requestSync(showResult: true)
+        cloudSync.requestSync(showResult: true, restoringMissingCategorizedText: true)
     }
 
     private func statusAnchor() -> NSRect? {

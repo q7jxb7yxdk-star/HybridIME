@@ -9,12 +9,12 @@ struct ClipboardCloudSession {
         try await transport.accountID()
     }
 
-    func synchronize() async throws {
+    func synchronize(restoringMissingCategorizedText: Bool = false) async throws {
         let account = try await accountID()
         for attempt in 0..<4 {
             try Task.checkCancellation()
             do {
-                try await synchronize(account: account)
+                try await synchronize(account: account, restoringMissingCategorizedText: restoringMissingCategorizedText)
                 return
             } catch where attempt < 3 && Self.canRetry(error) {
                 continue
@@ -22,13 +22,13 @@ struct ClipboardCloudSession {
         }
     }
 
-    private func synchronize(account: String) async throws {
+    private func synchronize(account: String, restoringMissingCategorizedText: Bool) async throws {
         let changes = try ClipboardHistory.cloudChanges(account: account)
         let cloudRecord = try await transport.readManifest(account: account)
         let remote = try cloudRecord.data.map {
             try JSONDecoder().decode(ClipboardHistory.CloudManifest.self, from: $0)
         } ?? ClipboardHistory.CloudManifest()
-        let merged = changes.merge(into: remote)
+        let merged = changes.merge(into: remote, restoringMissingCategorizedText: restoringMissingCategorizedText)
         let addedImageKeys = merged.imageKeys.subtracting(remote.imageKeys)
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("HybridIME-Clipboard-\(UUID().uuidString)", isDirectory: true)

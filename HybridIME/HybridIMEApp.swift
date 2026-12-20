@@ -6,7 +6,9 @@
 //
 
 import AppKit
+import Carbon
 import InputMethodKit
+import OSLog
 
 @MainActor
 final class InputResources {
@@ -33,8 +35,14 @@ final class InputResources {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private static let inputSourceLogger = Logger(
+        subsystem: "com.sunny.inputmethod.hybridime",
+        category: "InputSourceDiagnostic"
+    )
     private var inputMethodServer: IMKServer?
     private var applicationDeactivationObserver: NSObjectProtocol?
+    private var inputSourceObserver: NSObjectProtocol?
+    private var lastInputSourceID: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard
@@ -51,6 +59,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: connectionName,
             bundleIdentifier: bundleIdentifier
         )
+        inputSourceObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.recordInputSource()
+            }
+        }
+        recordInputSource()
         applicationDeactivationObserver = NSWorkspace.shared
             .notificationCenter
             .addObserver(
@@ -70,11 +88,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let inputSourceObserver {
+            DistributedNotificationCenter.default().removeObserver(inputSourceObserver)
+        }
         if let applicationDeactivationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(
                 applicationDeactivationObserver
             )
         }
+    }
+
+    private func recordInputSource() {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let property = TISGetInputSourceProperty(source, kTISPropertyInputSourceID)
+        else { return }
+        let currentID = Unmanaged<CFString>.fromOpaque(property).takeUnretainedValue() as String
+        guard currentID != lastInputSourceID else { return }
+        let appID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
+        let previousID = lastInputSourceID ?? "unknown"
+        lastInputSourceID = currentID
+        Self.inputSourceLogger.notice(
+            "source previous=\(previousID, privacy: .public) current=\(currentID, privacy: .public) app=\(appID, privacy: .public)"
+        )
     }
 }
 

@@ -20,8 +20,10 @@ struct ClipboardHistory {
         var categoryID: UUID?
         fileprivate var imageDigest: Data? = nil
         var copiedAt: Date? = nil
+        fileprivate var usesIndependentCloudKey: Bool? = nil
 
         nonisolated var cloudKey: String {
+            if usesIndependentCloudKey == true { return "clip-\(id.uuidString)" }
             let digest: Data
             if kind == .image, let imageDigest {
                 digest = imageDigest
@@ -189,6 +191,13 @@ struct ClipboardHistory {
         try update { snapshot in
             if let categoryID, !snapshot.categories.contains(where: { $0.id == categoryID }) { return }
             guard let index = snapshot.clips.firstIndex(where: { $0.id == id }) else { return }
+            let clip = snapshot.clips[index]
+            if let key = clip.contentKey, snapshot.clips.contains(where: { other in
+                other.id != id && other.contentKey == key
+                    && (other.categoryID == nil) == (categoryID == nil)
+            }) {
+                throw StoreError.duplicateClip
+            }
             snapshot.clips[index].categoryID = categoryID
         }
     }
@@ -239,7 +248,10 @@ struct ClipboardHistory {
     }
 
     @discardableResult
-    static func saveItem(_ content: ItemContent, replacing item: Clip? = nil, in categoryID: UUID? = nil) throws -> UUID {
+    static func saveItem(
+        _ content: ItemContent, replacing item: Clip? = nil, in categoryID: UUID? = nil,
+        preservingMatchingRecentText: Bool = false
+    ) throws -> UUID {
         guard content.canSave else { throw StoreError.emptyClip }
         let kind: Clip.Kind
         let text: String?
@@ -275,13 +287,20 @@ struct ClipboardHistory {
                 throw StoreError.clipChanged
             }
             // A replacement gets its own file and sync identity so the old image remains valid until commit.
-            let replacement = Clip(
+            var replacement = Clip(
                 id: UUID(), kind: kind, text: text, imageType: imageType, categoryID: destination,
                 imageDigest: digest, copiedAt: original == nil ? Date() : original?.copiedAt
             )
-            if let original, original.cloudKey == replacement.cloudKey { return original.id }
-            if previous.clips.contains(where: { $0.cloudKey == replacement.cloudKey }) {
-                throw StoreError.duplicateClip
+            let contentKey = replacement.contentKey
+            if let original, original.contentKey == contentKey { return original.id }
+            let matches = previous.clips.filter { $0.contentKey == contentKey }
+            if !matches.isEmpty {
+                guard preservingMatchingRecentText, text != nil, destination != nil,
+                      matches.allSatisfy({ $0.categoryID == nil }) else {
+                    throw StoreError.duplicateClip
+                }
+                // Keep the existing recent entry and its sync key intact.
+                replacement.usesIndependentCloudKey = true
             }
 
             var next = previous
@@ -334,14 +353,17 @@ struct ClipboardHistory {
                 id: UUID(), kind: kind, text: text, imageType: imageType, categoryID: nil,
                 imageDigest: image == nil ? nil : stamp.digest, copiedAt: Date()
             )
-            if let key = clip.contentKey, let index = next.clips.firstIndex(where: { $0.contentKey == key }) {
-                if next.clips[index].categoryID == nil {
+            if let key = clip.contentKey {
+                let matches = next.clips.indices.filter { next.clips[$0].contentKey == key }
+                if let index = matches.first(where: { next.clips[$0].categoryID == nil }) {
                     var existing = next.clips.remove(at: index)
                     existing.copiedAt = clip.copiedAt
                     next.clips.insert(existing, at: 0)
                 }
-                try persistLocal(next, previous: previous, in: directory)
-                return false
+                if !matches.isEmpty {
+                    try persistLocal(next, previous: previous, in: directory)
+                    return false
+                }
             }
 
             let imageURL = imageURL(clip, in: directory)
@@ -545,6 +567,16 @@ extension ClipboardHistory {
             Set(clips.values.lazy.filter { $0.kind == .image }.map(\.cloudKey))
         }
 
+        fileprivate func isMissingIndependentCategorizedText(_ clip: Clip) -> Bool {
+            guard clip.usesIndependentCloudKey == true, let categoryID = clip.categoryID,
+                  let text = clip.text, categories[categoryID] != nil else { return false }
+            let key = clip.cloudKey
+            guard clips[key] == nil, deletions[key] == nil else { return false }
+            return !clips.values.contains {
+                $0.id == clip.id || ($0.categoryID == categoryID && $0.text == text)
+            }
+        }
+
         mutating func trimRecent() {
             let kept = ClipboardHistory.retainedClips(clips.values.sorted(by: ClipboardHistory.moreRecent))
             clips = Dictionary(kept.map { ($0.cloudKey, $0) }, uniquingKeysWith: { first, _ in first })
@@ -557,7 +589,7 @@ extension ClipboardHistory {
         fileprivate let categories: [Category]
         fileprivate let orders: [String: ManualOrder]?
 
-        func merge(into remote: CloudManifest) -> CloudManifest {
+        func merge(into remote: CloudManifest, restoringMissingCategorizedText: Bool = false) -> CloudManifest {
             var merged = remote
             for category in categories where state.categories.contains(category.id) {
                 merged.categories[category.id] = category
@@ -613,6 +645,11 @@ extension ClipboardHistory {
                     continue
                 }
                 merged.clips[key] = clip
+            }
+            if restoringMissingCategorizedText {
+                for clip in clips where merged.isMissingIndependentCategorizedText(clip) {
+                    merged.clips[clip.cloudKey] = clip
+                }
             }
             merged.trimRecent()
             return merged
@@ -690,8 +727,14 @@ extension ClipboardHistory {
         try withStore { directory, snapshot in
             try verifyCloudChanges(changes, snapshot: snapshot)
             var next = snapshot
-            let localOnly = snapshot.clips.filter { $0.kind == .image && $0.imageDigest == nil }
-            next.clips = (Array(manifest.clips.values) + localOnly).sorted(by: moreRecent)
+            let remoteClips = manifest.clips.values
+            let localOnly = snapshot.clips.filter { clip in
+                if clip.kind == .image && clip.imageDigest == nil { return true }
+
+                // Older clients can omit the categorized copy when collapsing equal text.
+                return manifest.isMissingIndependentCategorizedText(clip)
+            }
+            next.clips = (Array(remoteClips) + localOnly).sorted(by: moreRecent)
             next.categories = manifest.categories.values.sorted {
                 $0.name == $1.name ? $0.id.uuidString < $1.id.uuidString : $0.name < $1.name
             }
